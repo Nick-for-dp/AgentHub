@@ -74,6 +74,10 @@ vi.mock('../../utils/embedAuth', () => ({
 }))
 
 import ChatPage from './ChatPage.vue'
+import {
+  EMBED_GUIDE_QUESTIONS,
+  EMBED_WELCOME_LINES,
+} from './embedWelcome'
 
 const PassThrough = defineComponent({
   template: '<div><slot /><slot name="overlay" /></div>',
@@ -140,6 +144,14 @@ function mountChatPage() {
         'a-tooltip': PassThrough,
       },
     },
+  })
+}
+
+function configureAuthenticatedEmbedSession() {
+  mocks.currentRoute.value = { meta: { embed: true }, query: {} }
+  mocks.getEmbedSession.mockResolvedValue({
+    authenticated: true,
+    expires_in: 3600,
   })
 }
 
@@ -231,6 +243,24 @@ describe('ChatPage', () => {
     standardPage.unmount()
   })
 
+  it('shows the embed welcome and exactly five configured guide questions in order', async () => {
+    configureAuthenticatedEmbedSession()
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.embed-welcome-text').text()).toBe(EMBED_WELCOME_LINES[0])
+    expect(wrapper.find('.embed-welcome-question').text()).toBe(EMBED_WELCOME_LINES[1])
+    const guideButtons = wrapper.findAll('.embed-guide-button')
+    expect(guideButtons).toHaveLength(5)
+    expect(guideButtons.map(button => button.text())).toEqual(
+      EMBED_GUIDE_QUESTIONS.map(item => item.text),
+    )
+    expect(guideButtons[0].element).toBeInstanceOf(HTMLButtonElement)
+    expect(wrapper.find('.welcome-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows the generic welcome prompt without exposing the agent code', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
@@ -239,8 +269,103 @@ describe('ChatPage', () => {
     await flushPromises()
 
     expect(wrapper.find('.welcome-text').text()).toBe('请提问')
+    expect(wrapper.find('.embed-welcome').exists()).toBe(false)
+    expect(wrapper.findAll('.embed-guide-button')).toHaveLength(0)
     expect(wrapper.text()).not.toContain('qa')
     expect(wrapper.text()).not.toContain('Agent')
+    wrapper.unmount()
+  })
+
+  it('disables guide questions while restoring the embed conversation', async () => {
+    configureAuthenticatedEmbedSession()
+    let resolveCurrentConversation!: (value: {
+      conversation: null
+      messages: []
+    }) => void
+    mocks.getCurrentConversation.mockImplementation(() => new Promise((resolve) => {
+      resolveCurrentConversation = resolve
+    }))
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const guideButtons = wrapper.findAll('.embed-guide-button')
+    expect(guideButtons).toHaveLength(5)
+    for (const button of guideButtons) {
+      expect((button.element as HTMLButtonElement).disabled).toBe(true)
+    }
+
+    await guideButtons[0].trigger('click')
+    await flushPromises()
+    expect(mocks.streamChat).not.toHaveBeenCalled()
+
+    resolveCurrentConversation({ conversation: null, messages: [] })
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('sends a guide question through the existing chat flow without prefilling the input', async () => {
+    configureAuthenticatedEmbedSession()
+    mocks.streamChat.mockResolvedValue(undefined)
+    const question = EMBED_GUIDE_QUESTIONS[1].text
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await wrapper.findAll('.embed-guide-button')[1].trigger('click')
+    await flushPromises()
+
+    expect(mocks.streamChat).toHaveBeenCalledTimes(1)
+    expect(mocks.streamChat.mock.calls[0][0]).toBe('qa')
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      question,
+      stream: true,
+      conversation_id: undefined,
+    })
+    expect(wrapper.text()).toContain(question)
+    expect(wrapper.find('.embed-welcome').exists()).toBe(false)
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('ignores rapid repeated guide question clicks while the first request is pending', async () => {
+    configureAuthenticatedEmbedSession()
+    let resolveStream!: () => void
+    mocks.streamChat.mockImplementation(() => new Promise<void>((resolve) => {
+      resolveStream = resolve
+    }))
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    const guideButton = wrapper.findAll('.embed-guide-button')[0]
+    await Promise.all([
+      guideButton.trigger('click'),
+      guideButton.trigger('click'),
+    ])
+    await flushPromises()
+
+    expect(mocks.streamChat).toHaveBeenCalledTimes(1)
+
+    resolveStream()
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('keeps the unified error and embed auth recovery for a failed guide question', async () => {
+    configureAuthenticatedEmbedSession()
+    mocks.streamChat.mockRejectedValue({
+      status: 401,
+      message: 'embed session expired',
+    })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await wrapper.findAll('.embed-guide-button')[0].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').text()).toBe('抱歉，出错了')
+    expect(mocks.setEmbedSessionActive).toHaveBeenLastCalledWith(false)
+    expect(wrapper.find('.hint-banner').text()).toContain('请先登录')
+    expect(mocks.streamChat).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

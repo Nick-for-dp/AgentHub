@@ -133,6 +133,27 @@
         </div>
 
         <!-- 无消息时的欢迎 -->
+        <div v-else-if="messages.length === 0 && !loading && isEmbedMode" class="embed-welcome">
+          <div class="embed-welcome-heading">
+            <div class="embed-welcome-greeting">
+              <RobotOutlined class="welcome-icon" />
+              <p class="embed-welcome-text">{{ EMBED_WELCOME_LINES[0] }}</p>
+            </div>
+            <p class="embed-welcome-question">{{ EMBED_WELCOME_LINES[1] }}</p>
+          </div>
+          <div class="embed-guide-questions" role="group" aria-label="引导问题">
+            <button
+              v-for="item in EMBED_GUIDE_QUESTIONS"
+              :key="item.id"
+              type="button"
+              class="embed-guide-button"
+              :disabled="loading || restoringConversation || !canChat"
+              @click="safeSend(item.text)"
+            >
+              {{ item.text }}
+            </button>
+          </div>
+        </div>
         <div v-else-if="messages.length === 0 && !loading" class="welcome-banner">
           <RobotOutlined class="welcome-icon" />
           <p class="welcome-text">请提问</p>
@@ -247,7 +268,7 @@
           :auto-size="{ minRows: 1, maxRows: 4 }"
           :placeholder="speechPlaceholder"
           :disabled="!canChat || speech.isRecording.value || speech.isTranscribing.value"
-          @press-enter.prevent="safeSend"
+          @press-enter.prevent="safeSend()"
         />
         <a-button
           v-if="speech.isSupported.value"
@@ -273,7 +294,7 @@
           :disabled="!canChat || (!question.trim() && !speech.transcript.value)"
           size="large"
           class="composer-send-button"
-          @click="safeSend"
+          @click="safeSend()"
         >
           发送
         </a-button>
@@ -316,6 +337,7 @@ import { useAuthStore } from '../../stores/auth'
 import { useCloudSpeechRecognition } from '../../composables/useCloudSpeechRecognition'
 import { useCloudSpeechSynthesis } from '../../composables/useCloudSpeechSynthesis'
 import { exchangeEmbedToken, getEmbedSession, logoutEmbedSession } from '../../api/embed'
+import { EMBED_GUIDE_QUESTIONS, EMBED_WELCOME_LINES } from './embedWelcome'
 import { setEmbedSessionActive } from '../../utils/embedAuth'
 import { randomUUID } from '../../utils/uuid'
 
@@ -957,9 +979,9 @@ function toggleSpeechOutput(text: string): void {
 }
 
 // 发送新问题时停止播报
-async function safeSend(): Promise<void> {
+async function safeSend(presetQuestion?: string): Promise<void> {
   synth.stop()
-  await send()
+  await send(presetQuestion)
 }
 
 // ── 打字机效果 ──────────────────────────────
@@ -1267,10 +1289,13 @@ function handleEmbedMessage(event: MessageEvent): void {
 }
 
 // ── 发送消息 ───────────────────────────────
-async function send() {
-  const current = (question.value || speech.transcript.value).trim()
+async function send(presetQuestion?: string) {
+  const current = (presetQuestion ?? (question.value || speech.transcript.value)).trim()
   if (!current || loading.value || !canChat.value) return
-  question.value = current
+  if (presetQuestion && restoringConversation.value) return
+  if (!presetQuestion) {
+    question.value = current
+  }
   speech.clearTranscript()
 
   errorMsg.value = ''
@@ -1766,6 +1791,89 @@ async function send() {
   margin: 0;
 }
 
+/* ---- 嵌入模式欢迎区 ---- */
+.embed-welcome {
+  width: min(100%, 720px);
+  margin: auto;
+  padding: 36px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+  text-align: center;
+}
+
+.embed-welcome-heading {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.embed-welcome-greeting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.embed-welcome-greeting .welcome-icon {
+  font-size: 32px;
+}
+
+.embed-welcome-text,
+.embed-welcome-question {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
+.embed-welcome-question {
+  text-align: center;
+}
+
+.embed-guide-questions {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.embed-guide-button {
+  min-height: 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-primary-border);
+  border-radius: 8px;
+  background: #f8fcff;
+  color: var(--color-text-primary);
+  font-size: 14px;
+  line-height: 1.45;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.embed-guide-button:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: var(--color-primary-bg);
+}
+
+.embed-guide-button:focus-visible {
+  border-color: var(--color-primary);
+  outline: 3px solid rgba(0, 122, 204, 0.16);
+  outline-offset: 2px;
+}
+
+.embed-guide-button:disabled {
+  color: var(--color-text-tertiary);
+  background: var(--color-bg-page);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 /* ---- 打字动画 ---- */
 .typing-dots {
   display: flex;
@@ -2217,6 +2325,60 @@ async function send() {
 
   .composer :deep(.ant-input) {
     padding: 10px 13px;
+  }
+}
+
+@media (max-width: 900px) {
+  .embed-guide-questions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .embed-welcome {
+    padding: 28px 4px;
+    gap: 16px;
+  }
+
+  .embed-welcome-heading {
+    gap: 6px;
+  }
+
+  .embed-welcome-greeting {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .embed-welcome-greeting .welcome-icon {
+    font-size: 28px;
+  }
+
+  .embed-welcome-text,
+  .embed-welcome-question {
+    font-size: 13px;
+  }
+
+  .embed-guide-questions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .embed-guide-button {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 360px) {
+  .embed-welcome-text,
+  .embed-welcome-question {
+    font-size: 12px;
+  }
+
+  .embed-welcome-greeting {
+    gap: 6px;
+  }
+
+  .embed-welcome-greeting .welcome-icon {
+    font-size: 24px;
   }
 }
 </style>
