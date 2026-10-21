@@ -37,6 +37,7 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=1)
     conversation_id: str | None = None
     stream: bool = True
+    start_new_conversation: bool = False
 
 
 @router.post("/{agent_code}")
@@ -85,6 +86,7 @@ async def chat(
             org_unit_id=subject.org_unit_id,
             conversation_id=payload.conversation_id,
             first_question=payload.question,
+            start_new_conversation=payload.start_new_conversation,
         )
         provider_conversation_id = platform_conversation.provider_conversation_id
         conversation_service.create_message(

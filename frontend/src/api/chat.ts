@@ -6,6 +6,7 @@ export interface ChatPayload {
   question: string
   conversation_id?: string
   stream?: boolean
+  start_new_conversation?: boolean
 }
 
 export interface ChatError {

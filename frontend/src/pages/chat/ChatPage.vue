@@ -6,7 +6,7 @@
       :class="['conversation-sidebar', {
         'sidebar-open': sidebarVisible,
         'sidebar-collapsed': !sidebarVisible,
-        'sidebar-mobile': isMobile
+        'sidebar-drawer': usesSidebarDrawer
       }]"
     >
       <div class="sidebar-header">
@@ -64,7 +64,7 @@
 
     <!-- 移动端遮罩 -->
     <div
-      v-if="showConversationChrome && isMobile && sidebarVisible"
+      v-if="showConversationChrome && usesSidebarDrawer && sidebarVisible"
       class="sidebar-overlay"
       @click="sidebarVisible = false"
     />
@@ -167,7 +167,7 @@
           :class="['message', msg.role]"
         >
           <!-- 智能体过程步骤 -->
-          <div v-if="msg.role === 'assistant' && (msg.steps.length > 0 || msg.isStreaming)" class="steps-section">
+          <div v-if="shouldShowWorkflow(msg)" class="steps-section">
             <button
               type="button"
               :class="['workflow-summary', getWorkflowStatus(msg)]"
@@ -175,7 +175,7 @@
               @click="msg.steps.length > 0 && (expandedSteps[msg.id] = !expandedSteps[msg.id])"
             >
               <span class="workflow-status-icon">
-                <LoadingOutlined v-if="isWorkflowRunning(msg)" spin />
+                <LoadingOutlined v-if="getWorkflowStatus(msg) === 'running'" spin />
                 <CloseCircleFilled v-else-if="getWorkflowStatus(msg) === 'failed'" />
                 <CheckCircleFilled v-else />
               </span>
@@ -206,7 +206,7 @@
             </div>
           </div>
           <!-- 步骤与回答的分隔线 -->
-          <div v-if="msg.role === 'assistant' && (msg.steps.length > 0 || msg.isStreaming) && msg.content" class="steps-divider"></div>
+          <div v-if="shouldShowWorkflow(msg) && msg.content" class="steps-divider"></div>
           <!-- 思考过程：可折叠 -->
           <div v-if="msg.displayThought" class="thought-section">
             <a-collapse :activeKey="thoughtOpen ? ['thought'] : []" ghost>
@@ -325,7 +325,6 @@ import DOMPurify from 'dompurify'
 import { streamChat } from '../../api/chat'
 import type { ChatError, StreamEvent } from '../../api/chat'
 import {
-  createConversation,
   deleteConversation,
   getConversation,
   getConversationMessages,
@@ -386,6 +385,8 @@ interface Step {
 }
 
 type StepStatus = Step['status']
+type EmbedSessionRestoreResult = 'authenticated' | 'needs-token' | 'stale'
+type MessageStatus = 'STREAMING' | 'COMPLETED' | 'FAILED' | 'INTERRUPTED'
 
 interface NodeEventPayload {
   node_id?: string
@@ -441,6 +442,7 @@ interface Message {
   id: string
   role: 'user' | 'assistant'
   content: string
+  status: MessageStatus
   thought: string
   displayContent: string | null
   displayThought: string
@@ -478,13 +480,22 @@ function buildStoredSteps(rawSteps: Array<Record<string, unknown>> | undefined):
   return result
 }
 
-function isWorkflowRunning(message: Message): boolean {
-  return message.isStreaming || message.steps.some(step => step.status === 'running' || step.status === 'retry')
+function isMessageFailed(message: Message): boolean {
+  return message.status === 'FAILED' || message.status === 'INTERRUPTED'
+}
+
+function shouldShowWorkflow(message: Message): boolean {
+  return (
+    message.role === 'assistant'
+    && (message.steps.length > 0 || message.isStreaming || isMessageFailed(message))
+  )
 }
 
 function getWorkflowStatus(message: Message): 'running' | 'finished' | 'failed' {
-  if (message.steps.some(step => step.status === 'failed')) return 'failed'
-  return isWorkflowRunning(message) ? 'running' : 'finished'
+  if (isMessageFailed(message) || message.steps.some(step => step.status === 'failed')) {
+    return 'failed'
+  }
+  return message.isStreaming ? 'running' : 'finished'
 }
 
 function getWorkflowTitle(message: Message): string {
@@ -496,7 +507,9 @@ function getWorkflowTitle(message: Message): string {
 
 function getWorkflowDetail(message: Message): string {
   const latest = message.steps[message.steps.length - 1]
-  if (!latest) return '正在准备处理流程'
+  if (!latest) {
+    return getWorkflowStatus(message) === 'failed' ? '消息处理失败' : '正在准备处理流程'
+  }
   if (latest.status === 'running') return `正在处理：${latest.title}`
   if (latest.status === 'retry') return `正在重试：${latest.title}`
   if (latest.status === 'failed') return `失败节点：${latest.title}`
@@ -504,7 +517,8 @@ function getWorkflowDetail(message: Message): string {
 }
 
 function getWorkflowCountText(message: Message): string {
-  return message.steps.length > 0 ? `${message.steps.length} 步` : '准备中'
+  if (message.steps.length > 0) return `${message.steps.length} 步`
+  return getWorkflowStatus(message) === 'failed' ? '失败' : '准备中'
 }
 
 function getStepStatusText(status: StepStatus): string {
@@ -521,6 +535,13 @@ function getUserInitial(name: string): string {
   return name.trim().slice(0, 1).toUpperCase() || '用'
 }
 
+function normalizeMessageStatus(status: string): MessageStatus {
+  if (status === 'FAILED' || status === 'INTERRUPTED' || status === 'STREAMING') {
+    return status
+  }
+  return 'COMPLETED'
+}
+
 function mapConversationMessage(item: ConversationMessage): Message | null {
   if (item.role === 'SYSTEM') return null
   const role = item.role === 'USER' ? 'user' : 'assistant'
@@ -528,6 +549,7 @@ function mapConversationMessage(item: ConversationMessage): Message | null {
     id: item.id,
     role,
     content: item.content,
+    status: normalizeMessageStatus(item.status),
     thought: item.thought || '',
     displayContent: role === 'assistant' ? item.content : '',
     displayThought: item.thought || '',
@@ -560,6 +582,7 @@ const thoughtOpen = ref(true)
 const expandedSteps = ref<Record<string, boolean>>({})
 const conversationId = ref<string | null>(null)
 const conversationTitle = ref('')
+const startNewConversation = ref(false)
 const conversationList = ref<Conversation[]>([])
 const loadingConversations = ref(false)
 const conversationPage = ref(1)
@@ -568,10 +591,13 @@ const conversationPageSize = 30
 const switchingConversationId = ref<string | null>(null)
 const deletingConversationId = ref<string | null>(null)
 let switchRequestSeq = 0
+let conversationRestoreSeq = 0
 const hasMoreConversations = computed(() => conversationList.value.length < conversationTotal.value)
 const windowWidth = ref(window.innerWidth)
 const isMobile = computed(() => windowWidth.value < 768)
-const sidebarVisible = ref(window.innerWidth >= 768)
+const isCompactSidebar = computed(() => isEmbedMode.value && windowWidth.value < 1180)
+const usesSidebarDrawer = computed(() => isMobile.value || isCompactSidebar.value)
+const sidebarVisible = ref(!usesSidebarDrawer.value)
 // 语音能力
 const speech = useCloudSpeechRecognition()
 const synth = useCloudSpeechSynthesis()
@@ -598,6 +624,7 @@ let pendingEmbedTokenRequestId = ''
 let queuedEmbedToken = ''
 let embedRenewTimer: ReturnType<typeof setTimeout> | null = null
 const consumedEmbedTokenJtis = new Set<string>()
+let embedAuthGeneration = 0
 
 function syncConversationUrl(id: string | null): void {
   const query = { ...router.currentRoute.value.query }
@@ -657,7 +684,6 @@ async function loadMoreConversations(): Promise<void> {
 async function deleteConversationItem(id: string): Promise<void> {
   if (deletingConversationId.value || loading.value) return
   deletingConversationId.value = id
-  errorMsg.value = ''
   try {
     await deleteConversation(id)
     conversationList.value = conversationList.value.filter(item => item.id !== id)
@@ -667,10 +693,11 @@ async function deleteConversationItem(id: string): Promise<void> {
       conversationTitle.value = ''
       messages.value = []
       expandedSteps.value = {}
+      startNewConversation.value = true
       syncConversationUrl(null)
     }
   } catch {
-    errorMsg.value = USER_ERROR_MESSAGE
+    // 辅助历史操作失败不阻断当前对话，保留原列表与当前会话。
   } finally {
     deletingConversationId.value = null
   }
@@ -680,8 +707,7 @@ async function switchConversation(id: string): Promise<void> {
   if (id === conversationId.value || loading.value) return
   const requestSeq = ++switchRequestSeq
   switchingConversationId.value = id
-  errorMsg.value = ''
-  if (isMobile.value) {
+  if (usesSidebarDrawer.value) {
     sidebarVisible.value = false
   }
   try {
@@ -699,11 +725,12 @@ async function switchConversation(id: string): Promise<void> {
       .map(mapConversationMessage)
       .filter((item): item is Message => item !== null)
     expandedSteps.value = {}
+    startNewConversation.value = false
     syncConversationUrl(conversation.id)
     await scrollBottom()
   } catch {
     if (requestSeq !== switchRequestSeq) return
-    errorMsg.value = USER_ERROR_MESSAGE
+    // 切换失败时保持原会话选中态和消息内容。
   } finally {
     if (requestSeq === switchRequestSeq) {
       switchingConversationId.value = null
@@ -711,8 +738,13 @@ async function switchConversation(id: string): Promise<void> {
   }
 }
 
-async function restoreCurrentConversation(): Promise<void> {
+async function restoreCurrentConversation(authGeneration?: number): Promise<void> {
   if (!hasConversationAccess.value) return
+  const requestSeq = ++conversationRestoreSeq
+  const isStale = () => (
+    requestSeq !== conversationRestoreSeq
+    || (authGeneration !== undefined && authGeneration !== embedAuthGeneration)
+  )
   restoringConversation.value = true
   try {
     const routeConversationId = router.currentRoute.value.query.conversation_id
@@ -722,61 +754,83 @@ async function restoreCurrentConversation(): Promise<void> {
     if (requestedId) {
       try {
         current = await getConversation(requestedId)
+        if (isStale()) return
         storedMessages = await getConversationMessages(requestedId)
+        if (isStale()) return
       } catch (err) {
         // URL 残留已删除/不存在的会话 ID 时静默回退，与后端 ensure_active_conversation
         // 的失效 ID 回退契约保持一致；其余错误（403、网络错误等）继续交给外层兜底。
+        if (isStale()) return
         if (getHttpStatus(err) !== 404) throw err
         syncConversationUrl(null)
       }
     }
     if (!current) {
       const currentState = await getCurrentConversation(agentCode.value)
+      if (isStale()) return
       current = currentState.conversation
       storedMessages = currentState.messages
     }
     if (current && current.agent_code !== agentCode.value) {
       syncConversationUrl(null)
       const currentState = await getCurrentConversation(agentCode.value)
+      if (isStale()) return
       current = currentState.conversation
       storedMessages = currentState.messages
     }
+    if (isStale()) return
     conversationId.value = current?.id ?? null
     conversationTitle.value = current?.title ?? ''
     messages.value = storedMessages
       .map(mapConversationMessage)
       .filter((item): item is Message => item !== null)
     expandedSteps.value = {}
+    startNewConversation.value = false
     syncConversationUrl(conversationId.value)
     await scrollBottom()
   } catch (err) {
-    if (getHttpStatus(err) === 401 && !isEmbedMode.value) {
+    if (isStale()) return
+    const status = getHttpStatus(err)
+    if (status === 401 && !isEmbedMode.value) {
       // 登录态过期：与 send() 对齐，清理失效登录态并跳转登录页
       auth.clearSession()
       errorMsg.value = USER_ERROR_MESSAGE
       router.push('/login')
+    } else if (status === 401 && isEmbedMode.value) {
+      setEmbedSessionActive(false)
+      embedSessionReady.value = false
+      embedAuthExpired.value = true
+      clearEmbedRenewTimer()
+      requestEmbedToken('unauthorized')
     } else {
-      errorMsg.value = USER_ERROR_MESSAGE
+      // 初始恢复失败优先回退空会话；已有消息时保留当前可用对话。
+      if (messages.value.length === 0) {
+        conversationId.value = null
+        conversationTitle.value = ''
+        expandedSteps.value = {}
+        syncConversationUrl(null)
+      }
     }
   } finally {
-    restoringConversation.value = false
+    if (!isStale()) {
+      restoringConversation.value = false
+    }
   }
 }
 
-async function handleNewConversation(): Promise<void> {
+function handleNewConversation(): void {
   if (loading.value || !hasConversationAccess.value) return
   errorMsg.value = ''
-  const conversation = await createConversation(agentCode.value)
-  conversationId.value = conversation.id
-  conversationTitle.value = conversation.title
+  startNewConversation.value = true
+  conversationId.value = null
+  conversationTitle.value = ''
   messages.value = []
   expandedSteps.value = {}
-  syncConversationUrl(conversation.id)
-  await scrollBottom()
-  if (isMobile.value) {
+  syncConversationUrl(null)
+  void scrollBottom()
+  if (usesSidebarDrawer.value) {
     sidebarVisible.value = false
   }
-  await refreshConversationList()
 }
 
 function scheduleStepTimer(callback: () => void, delayMs: number): void {
@@ -1039,10 +1093,12 @@ function stopTypewriter() {
 }
 
 function onWindowResize(): void {
-  const wasMobile = isMobile.value
+  const wasDrawer = usesSidebarDrawer.value
   windowWidth.value = window.innerWidth
-  if (wasMobile && !isMobile.value) {
+  if (!usesSidebarDrawer.value) {
     sidebarVisible.value = true
+  } else if (!wasDrawer) {
+    sidebarVisible.value = false
   }
 }
 
@@ -1053,8 +1109,8 @@ onMounted(() => {
     window.addEventListener('message', handleEmbedMessage)
     setEmbedSessionActive(false)
     postEmbedMessage('AGENTHUB_READY')
-    void restoreEmbedSession().then((restored) => {
-      if (!restored) requestEmbedToken('initial')
+    void restoreEmbedSession().then((result) => {
+      if (result === 'needs-token') requestEmbedToken('initial')
     })
   } else {
     void restoreCurrentConversation()
@@ -1189,29 +1245,33 @@ function scheduleEmbedRenew(expiresIn: number): void {
   }, renewDelayMs)
 }
 
-async function restoreEmbedSession(): Promise<boolean> {
-  if (!isEmbedMode.value) return false
+async function restoreEmbedSession(): Promise<EmbedSessionRestoreResult> {
+  if (!isEmbedMode.value) return 'stale'
+  const generation = ++embedAuthGeneration
   try {
     setEmbedSessionActive(true)
     const session = await getEmbedSession()
+    if (generation !== embedAuthGeneration) return 'stale'
     embedSessionReady.value = session.authenticated
     embedAuthExpired.value = !session.authenticated
     setEmbedSessionActive(session.authenticated)
     if (session.authenticated) {
       scheduleEmbedRenew(session.expires_in)
-      await restoreCurrentConversation()
+      await restoreCurrentConversation(generation)
+      if (generation !== embedAuthGeneration) return 'stale'
       await refreshConversationList()
-      return true
+      return 'authenticated'
     } else {
       clearEmbedRenewTimer()
     }
   } catch {
+    if (generation !== embedAuthGeneration) return 'stale'
     setEmbedSessionActive(false)
     embedSessionReady.value = false
     embedAuthExpired.value = true
     clearEmbedRenewTimer()
   }
-  return false
+  return 'needs-token'
 }
 
 async function activateEmbedSession(token: string): Promise<void> {
@@ -1224,20 +1284,26 @@ async function activateEmbedSession(token: string): Promise<void> {
     return
   }
   consumedEmbedTokenJtis.add(tokenJti)
-  const shouldRestoreSession = !hasConversationAccess.value
+  const shouldRestoreSession = (
+    !hasConversationAccess.value || restoringConversation.value
+  )
+  const generation = ++embedAuthGeneration
   embedExchangeInFlight = true
   try {
     setEmbedSessionActive(true)
     const resp = await exchangeEmbedToken(token, agentCode.value)
+    if (generation !== embedAuthGeneration) return
     embedSessionReady.value = true
     embedAuthExpired.value = false
     setEmbedSessionActive(true)
     scheduleEmbedRenew(resp.expires_in)
     if (shouldRestoreSession) {
-      await restoreCurrentConversation()
+      await restoreCurrentConversation(generation)
+      if (generation !== embedAuthGeneration) return
       await refreshConversationList()
     }
   } catch {
+    if (generation !== embedAuthGeneration) return
     setEmbedSessionActive(false)
     embedSessionReady.value = false
     embedAuthExpired.value = true
@@ -1255,6 +1321,9 @@ async function activateEmbedSession(token: string): Promise<void> {
 }
 
 async function clearEmbedSession(): Promise<void> {
+  embedAuthGeneration += 1
+  conversationRestoreSeq += 1
+  restoringConversation.value = false
   setEmbedSessionActive(false)
   pendingEmbedTokenRequestId = ''
   queuedEmbedToken = ''
@@ -1266,6 +1335,7 @@ async function clearEmbedSession(): Promise<void> {
   conversationList.value = []
   conversationId.value = null
   conversationTitle.value = ''
+  startNewConversation.value = false
   await logoutEmbedSession()
 }
 
@@ -1297,6 +1367,7 @@ async function send(presetQuestion?: string) {
     question.value = current
   }
   speech.clearTranscript()
+  const shouldStartNewConversation = startNewConversation.value
 
   errorMsg.value = ''
   thoughtOpen.value = true
@@ -1314,6 +1385,7 @@ async function send(presetQuestion?: string) {
     id: randomUUID(),
     role: 'user',
     content: current,
+    status: 'COMPLETED',
     thought: '',
     displayContent: '',
     displayThought: '',
@@ -1324,6 +1396,7 @@ async function send(presetQuestion?: string) {
     id: randomUUID(),
     role: 'assistant',
     content: '',
+    status: 'STREAMING',
     thought: '',
     displayContent: '',
     displayThought: '',
@@ -1339,7 +1412,14 @@ async function send(presetQuestion?: string) {
   try {
     await streamChat(
       agentCode.value,
-      { question: current, stream: true, conversation_id: conversationId.value || undefined },
+      {
+        question: current,
+        stream: true,
+        conversation_id: shouldStartNewConversation
+          ? undefined
+          : conversationId.value || undefined,
+        ...(shouldStartNewConversation ? { start_new_conversation: true } : {}),
+      },
       (event: StreamEvent) => {
         // 流式错误事件 — 包括 Dify 顶层 error（event.error）和 chat.py 异常（event.message）
         if (event.event === 'error') {
@@ -1359,16 +1439,19 @@ async function send(presetQuestion?: string) {
         }
         if (event.conversation_id) {
           conversationId.value = event.conversation_id
+          startNewConversation.value = false
           conversationTitle.value = conversationTitle.value || current.slice(0, 30)
           syncConversationUrl(event.conversation_id)
         }
         scheduleScrollLatest()
       },
     )
+    assistantMsg.status = 'COMPLETED'
     // 流结束：让打字机继续跑完剩余内容
     // 不做 stopTypewriter，由 setInterval 自动检测 completed 后停止
   } catch (err: unknown) {
     const e = err as ChatError
+    assistantMsg.status = 'FAILED'
     // 清除空的 assistant 消息
     if (!assistantMsg.content && !assistantMsg.thought && assistantMsg.steps.length === 0) {
       messages.value = messages.value.filter((m) => m.id !== assistantMsg.id)
@@ -1383,7 +1466,6 @@ async function send(presetQuestion?: string) {
         embedSessionReady.value = false
         embedAuthExpired.value = true
         clearEmbedRenewTimer()
-        errorMsg.value = USER_ERROR_MESSAGE
         requestEmbedToken('unauthorized')
       } else {
         // token 过期或无效，清理登录态并跳转
@@ -1614,6 +1696,7 @@ async function send(presetQuestion?: string) {
 /* ---- 面板 ---- */
 .chat-panel {
   width: min(920px, 100%);
+  min-width: 0;
   height: calc(100dvh - 56px);
   min-height: 640px;
   display: grid;
@@ -2254,6 +2337,42 @@ async function send(presetQuestion?: string) {
   min-height: 0;
   border-radius: 0;
   box-shadow: none;
+}
+
+.chat-page-embed .messages {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.chat-page-embed .embed-welcome {
+  max-width: 100%;
+}
+
+@media (min-width: 768px) and (max-width: 1179px) {
+  .chat-page-embed .conversation-sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 100;
+    width: 260px;
+    height: 100dvh;
+    min-height: 0;
+    border-right: 1px solid var(--color-border);
+    transform: translateX(-100%);
+    transition: transform 0.25s ease;
+  }
+
+  .chat-page-embed .conversation-sidebar.sidebar-open {
+    transform: translateX(0);
+  }
+
+  .chat-page-embed .chat-panel {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    border-radius: 0;
+  }
 }
 
 @media (max-width: 767px) {

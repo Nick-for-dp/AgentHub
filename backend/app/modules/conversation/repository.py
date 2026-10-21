@@ -30,12 +30,18 @@ class ConversationRepository:
         user_id: str,
         agent_id: str,
     ) -> Conversation | None:
+        has_messages = (
+            select(ConversationMessage.id)
+            .where(ConversationMessage.conversation_id == Conversation.id)
+            .exists()
+        )
         stmt = (
             select(Conversation)
             .where(
                 Conversation.user_id == user_id,
                 Conversation.agent_id == agent_id,
                 Conversation.status == ConversationStatus.ACTIVE,
+                has_messages,
             )
             .order_by(Conversation.last_message_at.desc())
             .limit(1)
@@ -51,7 +57,15 @@ class ConversationRepository:
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[Conversation], int]:
-        stmt = select(Conversation).where(Conversation.user_id == user_id)
+        has_messages = (
+            select(ConversationMessage.id)
+            .where(ConversationMessage.conversation_id == Conversation.id)
+            .exists()
+        )
+        stmt = select(Conversation).where(
+            Conversation.user_id == user_id,
+            has_messages,
+        )
         if agent_id:
             stmt = stmt.where(Conversation.agent_id == agent_id)
         if not include_deleted:

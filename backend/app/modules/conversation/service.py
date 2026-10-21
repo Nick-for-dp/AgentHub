@@ -147,13 +147,23 @@ class ConversationService:
         org_unit_id: str | None,
         conversation_id: str | None,
         first_question: str,
+        start_new_conversation: bool = False,
     ) -> Conversation:
         """确保存在可用会话。传入 conversation_id 时直接恢复；否则取最新 ACTIVE，没有则新建。
 
         传入的 conversation_id 在库中不存在时（如客户端 URL 残留了已删除或重建库前的旧 ID），
         不抛 404 阻断聊天，而是静默回退到“取当前 ACTIVE / 新建”。
         但归属校验仍然生效：会话属于其他用户或其他 Agent 时必须拒绝，不能借回退绕过越权。
+        显式要求开始新会话时忽略已有 conversation_id，直接用本条问题创建新会话。
         """
+        if start_new_conversation:
+            return self.create_for_agent(
+                agent=agent,
+                user_id=user_id,
+                org_unit_id=org_unit_id,
+                title=first_question,
+            )
+
         if conversation_id:
             existing = self.repository.get_conversation(conversation_id)
             # 不存在或已删除：视为无效 ID，丢弃后走下方“当前/新建”回退逻辑

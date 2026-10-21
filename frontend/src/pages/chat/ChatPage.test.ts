@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   getEmbedSession: vi.fn(),
   logoutEmbedSession: vi.fn(),
   setEmbedSessionActive: vi.fn(),
+  randomUUID: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
@@ -71,6 +72,10 @@ vi.mock('../../api/embed', () => ({
 
 vi.mock('../../utils/embedAuth', () => ({
   setEmbedSessionActive: mocks.setEmbedSessionActive,
+}))
+
+vi.mock('../../utils/uuid', () => ({
+  randomUUID: mocks.randomUUID,
 }))
 
 import ChatPage from './ChatPage.vue'
@@ -127,6 +132,16 @@ const AlertStub = defineComponent({
   template: '<div class="error-message">{{ message }}</div>',
 })
 
+const PopconfirmStub = defineComponent({
+  emits: ['confirm'],
+  template: `
+    <div>
+      <slot />
+      <button type="button" class="popconfirm-confirm" @click="$emit('confirm')">确认</button>
+    </div>
+  `,
+})
+
 function mountChatPage() {
   return shallowMount(ChatPage, {
     global: {
@@ -139,7 +154,7 @@ function mountChatPage() {
         'a-menu': PassThrough,
         'a-menu-divider': defineComponent({ template: '<div />' }),
         'a-menu-item': PassThrough,
-        'a-popconfirm': PassThrough,
+        'a-popconfirm': PopconfirmStub,
         'a-textarea': TextareaStub,
         'a-tooltip': PassThrough,
       },
@@ -153,6 +168,22 @@ function configureAuthenticatedEmbedSession() {
     authenticated: true,
     expires_in: 3600,
   })
+}
+
+function setWindowWidth(width: number) {
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: width,
+  })
+}
+
+function makeEmbedToken(jti: string): string {
+  const payload = btoa(JSON.stringify({ jti }))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+  return `header.${payload}.signature`
 }
 
 function storedConversation(id = 'conversation-1') {
@@ -173,6 +204,7 @@ function storedConversation(id = 'conversation-1') {
 function storedAssistantMessage(
   id: string,
   steps: Array<Record<string, unknown>>,
+  status = 'COMPLETED',
 ) {
   return {
     id,
@@ -182,7 +214,7 @@ function storedAssistantMessage(
     content: '这是历史回答',
     thought: '',
     steps,
-    status: 'COMPLETED',
+    status,
     created_at: '2026-09-21T08:00:00Z',
     updated_at: '2026-09-21T08:00:00Z',
   }
@@ -195,7 +227,10 @@ async function submitQuestion(wrapper: ReturnType<typeof mountChatPage>, questio
 
 describe('ChatPage', () => {
   beforeEach(() => {
+    let uuidSequence = 0
     vi.clearAllMocks()
+    setWindowWidth(1280)
+    mocks.randomUUID.mockImplementation(() => `generated-${++uuidSequence}`)
     mocks.currentRoute.value = { meta: {}, query: {} }
     mocks.authState.currentUser = null
     mocks.authState.isLoggedIn = false
@@ -241,6 +276,54 @@ describe('ChatPage', () => {
 
     expect(standardPage.find('.hint-banner').text()).toContain('请先登录')
     standardPage.unmount()
+  })
+
+  it('uses a compact drawer for embed widths below 1180px', async () => {
+    setWindowWidth(1024)
+    configureAuthenticatedEmbedSession()
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const sidebar = wrapper.find('.conversation-sidebar')
+    expect(sidebar.classes()).toContain('sidebar-collapsed')
+    expect(sidebar.classes()).toContain('sidebar-drawer')
+    expect(wrapper.find('.sidebar-overlay').exists()).toBe(false)
+
+    await wrapper.find('.sidebar-toggle-btn').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('.conversation-sidebar').classes()).not.toContain('sidebar-collapsed')
+    expect(wrapper.find('.sidebar-overlay').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps the side-by-side embed layout at 1180px and above', async () => {
+    setWindowWidth(1180)
+    configureAuthenticatedEmbedSession()
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const sidebar = wrapper.find('.conversation-sidebar')
+    expect(sidebar.classes()).not.toContain('sidebar-collapsed')
+    expect(sidebar.classes()).not.toContain('sidebar-drawer')
+    expect(wrapper.find('.sidebar-overlay').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the standard chat desktop layout unchanged at 1024px', async () => {
+    setWindowWidth(1024)
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const sidebar = wrapper.find('.conversation-sidebar')
+    expect(sidebar.classes()).not.toContain('sidebar-collapsed')
+    expect(sidebar.classes()).not.toContain('sidebar-drawer')
+    wrapper.unmount()
   })
 
   it('shows the embed welcome and exactly five configured guide questions in order', async () => {
@@ -350,7 +433,7 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('keeps the unified error and embed auth recovery for a failed guide question', async () => {
+  it('requests a new embed token after a 401 without showing an error', async () => {
     configureAuthenticatedEmbedSession()
     mocks.streamChat.mockRejectedValue({
       status: 401,
@@ -362,10 +445,254 @@ describe('ChatPage', () => {
     await wrapper.findAll('.embed-guide-button')[0].trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('.error-message').text()).toBe('抱歉，出错了')
+    expect(wrapper.find('.error-message').exists()).toBe(false)
     expect(mocks.setEmbedSessionActive).toHaveBeenLastCalledWith(false)
     expect(wrapper.find('.hint-banner').text()).toContain('请先登录')
     expect(mocks.streamChat).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('keeps a new conversation local until the first message is sent', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.getCurrentConversation.mockResolvedValue({
+      conversation: storedConversation(),
+      messages: [storedAssistantMessage('message-1', [])],
+    })
+    mocks.streamChat.mockImplementation(
+      async (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({ conversation_id: 'new-conversation' })
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    const listCallsBeforeNew = mocks.listConversations.mock.calls.length
+
+    await wrapper.find('.header-icon-button').trigger('click')
+    await flushPromises()
+
+    expect(mocks.createConversation).not.toHaveBeenCalled()
+    expect(mocks.listConversations).toHaveBeenCalledTimes(listCallsBeforeNew)
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+
+    await submitQuestion(wrapper, '第一条新问题')
+    await flushPromises()
+
+    const firstPayload = mocks.streamChat.mock.calls[0][1] as Record<string, unknown>
+    expect(firstPayload).toMatchObject({
+      question: '第一条新问题',
+      start_new_conversation: true,
+      conversation_id: undefined,
+    })
+    expect(mocks.listConversations.mock.calls.length).toBeGreaterThan(listCallsBeforeNew)
+
+    await submitQuestion(wrapper, '后续问题')
+    await flushPromises()
+
+    const secondPayload = mocks.streamChat.mock.calls[1][1] as Record<string, unknown>
+    expect(secondPayload.conversation_id).toBe('new-conversation')
+    expect(secondPayload.start_new_conversation).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('silently falls back to an empty conversation when initial restore fails', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.getCurrentConversation.mockRejectedValue({ response: { status: 500 } })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps auxiliary history failures silent', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.getCurrentConversation.mockResolvedValue({
+      conversation: storedConversation(),
+      messages: [storedAssistantMessage('message-1', [])],
+    })
+    const secondConversation = {
+      ...storedConversation('conversation-2'),
+      title: '第二个会话',
+    }
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation(), secondConversation],
+      total: 2,
+      page: 1,
+      page_size: 30,
+    })
+    mocks.getConversation.mockRejectedValue({ response: { status: 500 } })
+    mocks.deleteConversation.mockRejectedValue({ response: { status: 500 } })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    await wrapper.findAll('.sidebar-item')[1].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.text()).toContain('这是历史回答')
+    expect(wrapper.find('.sidebar-item.active').text()).toContain('历史会话')
+
+    await wrapper.find('.sidebar-delete-btn').trigger('click')
+    await wrapper.find('.popconfirm-confirm').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.findAll('.sidebar-item')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('keeps conversation list failures silent', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.listConversations.mockRejectedValue({ response: { status: 500 } })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('ignores a stale restore 401 after a new embed exchange completes', async () => {
+    configureAuthenticatedEmbedSession()
+    let rejectOldRestore!: (reason: unknown) => void
+    mocks.getCurrentConversation
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectOldRestore = reject
+      }))
+      .mockResolvedValueOnce({
+        conversation: storedConversation('new-conversation'),
+        messages: [storedAssistantMessage('new-message', [])],
+      })
+    mocks.streamChat.mockRejectedValue({ status: 401, message: 'old cookie expired' })
+    mocks.exchangeEmbedToken.mockResolvedValue({
+      authenticated: true,
+      expires_in: 3600,
+    })
+    mocks.randomUUID
+      .mockReturnValueOnce('user-message-id')
+      .mockReturnValueOnce('assistant-message-id')
+      .mockReturnValueOnce('token-request-id')
+      .mockReturnValue('generated-id')
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '恢复期间发送')
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'http://127.0.0.1:8300',
+      data: {
+        type: 'AGENTHUB_EMBED_TOKEN',
+        request_id: 'token-request-id',
+        token: makeEmbedToken('fresh-jti'),
+      },
+    }))
+    await flushPromises()
+
+    expect(mocks.exchangeEmbedToken).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('这是历史回答')
+
+    rejectOldRestore({ response: { status: 401 } })
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.text()).toContain('这是历史回答')
+    wrapper.unmount()
+  })
+
+  it('replaces a pending embed restore with the exchange generation and restores history once', async () => {
+    configureAuthenticatedEmbedSession()
+    let rejectOldRestore!: (reason: unknown) => void
+    mocks.getCurrentConversation
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectOldRestore = reject
+      }))
+      .mockResolvedValueOnce({
+        conversation: storedConversation('fresh-conversation'),
+        messages: [storedAssistantMessage('fresh-message', [])],
+      })
+    mocks.streamChat.mockRejectedValue({ status: 401, message: 'old cookie expired' })
+    mocks.exchangeEmbedToken.mockResolvedValue({
+      authenticated: true,
+      expires_in: 3600,
+    })
+    mocks.randomUUID
+      .mockReturnValueOnce('user-message-id')
+      .mockReturnValueOnce('assistant-message-id')
+      .mockReturnValueOnce('exchange-token-request')
+      .mockReturnValue('generated-id')
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '恢复期间发送')
+    await flushPromises()
+
+    const uuidCallsBeforeExchange = mocks.randomUUID.mock.calls.length
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'http://127.0.0.1:8300',
+      data: {
+        type: 'AGENTHUB_EMBED_TOKEN',
+        request_id: 'exchange-token-request',
+        token: makeEmbedToken('replacement-jti'),
+      },
+    }))
+    await flushPromises()
+
+    expect(mocks.exchangeEmbedToken).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('这是历史回答')
+    expect((wrapper.find('.header-icon-button').element as HTMLButtonElement).disabled).toBe(false)
+
+    rejectOldRestore({ response: { status: 401 } })
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.text()).toContain('这是历史回答')
+    expect((wrapper.find('.header-icon-button').element as HTMLButtonElement).disabled).toBe(false)
+    expect(mocks.randomUUID.mock.calls.length).toBe(uuidCallsBeforeExchange)
+    wrapper.unmount()
+  })
+
+  it('shows the unified error when embed token exchange finally fails', async () => {
+    configureAuthenticatedEmbedSession()
+    mocks.getEmbedSession.mockResolvedValue({
+      authenticated: false,
+      expires_in: 0,
+    })
+    mocks.exchangeEmbedToken.mockRejectedValue(new Error('exchange failed'))
+    mocks.randomUUID
+      .mockReturnValueOnce('initial-token-request')
+      .mockReturnValue('generated-id')
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'http://127.0.0.1:8300',
+      data: {
+        type: 'AGENTHUB_EMBED_TOKEN',
+        request_id: 'initial-token-request',
+        token: makeEmbedToken('failed-jti'),
+      },
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').text()).toBe('抱歉，出错了')
+    expect(mocks.setEmbedSessionActive).toHaveBeenLastCalledWith(false)
     wrapper.unmount()
   })
 
@@ -418,8 +745,47 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('shows the customer-facing running title', async () => {
-    vi.useFakeTimers()
+  it('uses message and node failure before streaming and completion', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.getCurrentConversation.mockResolvedValue({
+      conversation: storedConversation(),
+      messages: [
+        storedAssistantMessage('completed-message', [
+          {
+            node_id: 'retrieval-1',
+            node_type: 'knowledge-retrieval',
+            title: '检索知识库',
+            status: 'finished',
+            elapsed_time: 0.4,
+          },
+        ]),
+        storedAssistantMessage('failed-message', [
+          {
+            node_id: 'retrieval-2',
+            node_type: 'knowledge-retrieval',
+            title: '检索知识库',
+            status: 'finished',
+            elapsed_time: 0.3,
+          },
+        ], 'FAILED'),
+        storedAssistantMessage('interrupted-message', [], 'INTERRUPTED'),
+      ],
+    })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const summaries = wrapper.findAll('.workflow-summary')
+    expect(summaries).toHaveLength(3)
+    expect(summaries[0].text()).toContain('已完成')
+    expect(summaries[1].text()).toContain('工作流执行失败')
+    expect(summaries[2].text()).toContain('工作流执行失败')
+    expect(summaries[2].find('.workflow-detail').text()).toBe('消息处理失败')
+    wrapper.unmount()
+  })
+
+  it('marks a message failed when SSE errors after emitting a workflow node', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
     mocks.streamChat.mockImplementation(
@@ -437,6 +803,44 @@ describe('ChatPage', () => {
             status: 'running',
           },
         })
+        throw { status: 500, message: 'stream failed after node' }
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '会失败的问题')
+    await flushPromises()
+
+    expect(wrapper.find('.error-message').text()).toBe('抱歉，出错了')
+    expect(wrapper.find('.workflow-title').text()).toBe('工作流执行失败')
+    expect(wrapper.find('.workflow-summary').classes()).toContain('failed')
+    wrapper.unmount()
+  })
+
+  it('shows the customer-facing running title', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    let resolveStream!: () => void
+    mocks.streamChat.mockImplementation(
+      (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({
+          event: 'node_started',
+          node: {
+            node_id: 'retrieval-1',
+            node_type: 'knowledge-retrieval',
+            title: '检索知识库',
+            status: 'running',
+          },
+        })
+        return new Promise<void>((resolve) => {
+          resolveStream = resolve
+        })
       },
     )
 
@@ -444,12 +848,20 @@ describe('ChatPage', () => {
     await flushPromises()
     await submitQuestion(wrapper, '金华有仓库吗？')
     await flushPromises()
-    await vi.advanceTimersByTimeAsync(520)
+    await vi.advanceTimersByTimeAsync(600)
     await nextTick()
 
     expect(wrapper.find('.workflow-title').text()).toBe('正在搜索')
-    expect(wrapper.find('.workflow-detail').text()).toBe('正在处理：检索知识库')
     expect(wrapper.find('.step-list').exists()).toBe(false)
+    expect(wrapper.find('.workflow-summary').classes()).toContain('running')
+
+    resolveStream()
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('.workflow-title').text()).toBe('已完成')
+    expect(wrapper.find('.workflow-detail').exists()).toBe(false)
+    expect(wrapper.find('.workflow-summary').classes()).toContain('finished')
     wrapper.unmount()
   })
 
