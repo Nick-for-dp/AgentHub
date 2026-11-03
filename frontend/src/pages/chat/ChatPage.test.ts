@@ -25,7 +25,6 @@ const mocks = vi.hoisted(() => ({
   deleteConversation: vi.fn(),
   getConversation: vi.fn(),
   getConversationMessages: vi.fn(),
-  getCurrentConversation: vi.fn(),
   listConversations: vi.fn(),
   exchangeEmbedToken: vi.fn(),
   getEmbedSession: vi.fn(),
@@ -60,7 +59,6 @@ vi.mock('../../api/conversations', () => ({
   deleteConversation: mocks.deleteConversation,
   getConversation: mocks.getConversation,
   getConversationMessages: mocks.getConversationMessages,
-  getCurrentConversation: mocks.getCurrentConversation,
   listConversations: mocks.listConversations,
 }))
 
@@ -117,7 +115,7 @@ const TextareaStub = defineComponent({
       :value="value"
       :disabled="disabled"
       @input="$emit('update:value', $event.target.value)"
-      @keydown.enter="$emit('press-enter')"
+      @keydown.enter="$emit('press-enter', $event)"
     />
   `,
 })
@@ -168,6 +166,23 @@ function configureAuthenticatedEmbedSession() {
     authenticated: true,
     expires_in: 3600,
   })
+}
+
+/** 打开带 conversation_id 的深链，这是默认入口之外唯一的自动恢复入口。 */
+function openDeepLink(conversationId = 'conversation-1', embed = false) {
+  mocks.currentRoute.value = {
+    meta: embed ? { embed: true } : {},
+    query: { conversation_id: conversationId },
+  }
+}
+
+/** 让深链恢复返回指定会话与历史消息。 */
+function mockStoredConversation(
+  conversation = storedConversation(),
+  messages = [storedAssistantMessage('message-1', [])],
+) {
+  mocks.getConversation.mockResolvedValue(conversation)
+  mocks.getConversationMessages.mockResolvedValue(messages)
 }
 
 function setWindowWidth(width: number) {
@@ -229,16 +244,21 @@ describe('ChatPage', () => {
   beforeEach(() => {
     let uuidSequence = 0
     vi.clearAllMocks()
+    // 让路由 mock 真正应用 replace({ query })：聊天页按 URL 判断恢复目标，
+    // 只记录调用而不更新 query 会让 URL 相关守卫无法被测试覆盖。
+    mocks.replace.mockImplementation((location: { query?: Record<string, unknown> }) => {
+      mocks.currentRoute.value = {
+        ...mocks.currentRoute.value,
+        query: { ...(location.query ?? {}) },
+      }
+      return Promise.resolve()
+    })
     setWindowWidth(1280)
     mocks.randomUUID.mockImplementation(() => `generated-${++uuidSequence}`)
     mocks.currentRoute.value = { meta: {}, query: {} }
     mocks.authState.currentUser = null
     mocks.authState.isLoggedIn = false
     mocks.ensureFreshSessionForChat.mockResolvedValue(true)
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: null,
-      messages: [],
-    })
     mocks.listConversations.mockResolvedValue({
       items: [],
       total: 0,
@@ -359,15 +379,14 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('disables guide questions while restoring the embed conversation', async () => {
+  it('disables guide questions while restoring a deep-linked embed conversation', async () => {
     configureAuthenticatedEmbedSession()
-    let resolveCurrentConversation!: (value: {
-      conversation: null
-      messages: []
-    }) => void
-    mocks.getCurrentConversation.mockImplementation(() => new Promise((resolve) => {
-      resolveCurrentConversation = resolve
+    openDeepLink('conversation-1', true)
+    let resolveConversation!: (value: ReturnType<typeof storedConversation>) => void
+    mocks.getConversation.mockImplementation(() => new Promise((resolve) => {
+      resolveConversation = resolve
     }))
+    mocks.getConversationMessages.mockResolvedValue([])
 
     const wrapper = mountChatPage()
     await flushPromises()
@@ -382,8 +401,10 @@ describe('ChatPage', () => {
     await flushPromises()
     expect(mocks.streamChat).not.toHaveBeenCalled()
 
-    resolveCurrentConversation({ conversation: null, messages: [] })
+    resolveConversation(storedConversation())
     await flushPromises()
+
+    expect((wrapper.findAll('.embed-guide-button')[0].element as HTMLButtonElement).disabled).toBe(false)
     wrapper.unmount()
   })
 
@@ -403,6 +424,7 @@ describe('ChatPage', () => {
       question,
       stream: true,
       conversation_id: undefined,
+      start_new_conversation: true,
     })
     expect(wrapper.text()).toContain(question)
     expect(wrapper.find('.embed-welcome').exists()).toBe(false)
@@ -452,12 +474,14 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('keeps a new conversation local until the first message is sent', async () => {
+  it('enters a new conversation draft on open without restoring the latest conversation', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: storedConversation(),
-      messages: [storedAssistantMessage('message-1', [])],
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation()],
+      total: 1,
+      page: 1,
+      page_size: 30,
     })
     mocks.streamChat.mockImplementation(
       async (
@@ -471,8 +495,19 @@ describe('ChatPage', () => {
 
     const wrapper = mountChatPage()
     await flushPromises()
-    const listCallsBeforeNew = mocks.listConversations.mock.calls.length
 
+    // 默认入口：不请求 /conversations/current（该封装已从前端移除），也不加载任何历史会话详情，
+    // URL 本来就没有 conversation_id，因此不做多余的路由 replace。
+    expect(mocks.getConversation).not.toHaveBeenCalled()
+    expect(mocks.getConversationMessages).not.toHaveBeenCalled()
+    expect(mocks.replace).not.toHaveBeenCalled()
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('这是历史回答')
+    // 侧栏历史列表照常加载，用户仍可显式点击进入。
+    expect(wrapper.findAll('.sidebar-item')).toHaveLength(1)
+    expect(mocks.createConversation).not.toHaveBeenCalled()
+
+    const listCallsBeforeNew = mocks.listConversations.mock.calls.length
     await wrapper.find('.header-icon-button').trigger('click')
     await flushPromises()
 
@@ -489,7 +524,6 @@ describe('ChatPage', () => {
       start_new_conversation: true,
       conversation_id: undefined,
     })
-    expect(mocks.listConversations.mock.calls.length).toBeGreaterThan(listCallsBeforeNew)
 
     await submitQuestion(wrapper, '后续问题')
     await flushPromises()
@@ -500,26 +534,70 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('silently falls back to an empty conversation when initial restore fails', async () => {
+  it('no longer exposes a current-conversation client to the chat page', async () => {
+    // 默认入口不再请求 GET /conversations/current；这里校验真实模块已不导出该封装，
+    // 避免有人重新引入调用而测试仍然通过。
+    const conversationsApi = await vi.importActual<Record<string, unknown>>('../../api/conversations')
+    expect('getCurrentConversation' in conversationsApi).toBe(false)
+  })
+
+  it('restores a conversation when the user clicks it in the sidebar', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.getCurrentConversation.mockRejectedValue({ response: { status: 500 } })
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation()],
+      total: 1,
+      page: 1,
+      page_size: 30,
+    })
+    mockStoredConversation()
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+
+    await wrapper.findAll('.sidebar-item')[0].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('这是历史回答')
+    expect(mocks.replace).toHaveBeenCalledWith({ query: { conversation_id: 'conversation-1' } })
+    expect(wrapper.find('.sidebar-item.active').text()).toContain('历史会话')
+
+    await submitQuestion(wrapper, '继续追问')
+    await flushPromises()
+
+    const payload = mocks.streamChat.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.conversation_id).toBe('conversation-1')
+    expect(payload.start_new_conversation).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('falls back to a new draft when the deep-linked conversation fails to load', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mocks.getConversation.mockRejectedValue({ response: { status: 500 } })
 
     const wrapper = mountChatPage()
     await flushPromises()
 
     expect(wrapper.find('.error-message').exists()).toBe(false)
     expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: {} })
     wrapper.unmount()
   })
 
   it('keeps auxiliary history failures silent', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: storedConversation(),
-      messages: [storedAssistantMessage('message-1', [])],
+    openDeepLink()
+    mocks.getConversation.mockImplementation(async (id: string) => {
+      if (id === 'conversation-1') return storedConversation()
+      throw { response: { status: 500 } }
     })
+    mocks.getConversationMessages.mockResolvedValue([storedAssistantMessage('message-1', [])])
     const secondConversation = {
       ...storedConversation('conversation-2'),
       title: '第二个会话',
@@ -530,11 +608,12 @@ describe('ChatPage', () => {
       page: 1,
       page_size: 30,
     })
-    mocks.getConversation.mockRejectedValue({ response: { status: 500 } })
     mocks.deleteConversation.mockRejectedValue({ response: { status: 500 } })
 
     const wrapper = mountChatPage()
     await flushPromises()
+
+    expect(wrapper.text()).toContain('这是历史回答')
 
     await wrapper.findAll('.sidebar-item')[1].trigger('click')
     await flushPromises()
@@ -565,41 +644,38 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('ignores a stale restore 401 after a new embed exchange completes', async () => {
+  it('ignores a stale restore 401 after the embed renew generation takes over', async () => {
+    vi.useFakeTimers()
     configureAuthenticatedEmbedSession()
+    mocks.getEmbedSession.mockResolvedValue({ authenticated: true, expires_in: 60 })
+    openDeepLink('conversation-1', true)
     let rejectOldRestore!: (reason: unknown) => void
-    mocks.getCurrentConversation
+    mocks.getConversation
       .mockImplementationOnce(() => new Promise((_resolve, reject) => {
         rejectOldRestore = reject
       }))
-      .mockResolvedValueOnce({
-        conversation: storedConversation('new-conversation'),
-        messages: [storedAssistantMessage('new-message', [])],
-      })
-    mocks.streamChat.mockRejectedValue({ status: 401, message: 'old cookie expired' })
+      .mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([storedAssistantMessage('message-1', [])])
     mocks.exchangeEmbedToken.mockResolvedValue({
       authenticated: true,
       expires_in: 3600,
     })
-    mocks.randomUUID
-      .mockReturnValueOnce('user-message-id')
-      .mockReturnValueOnce('assistant-message-id')
-      .mockReturnValueOnce('token-request-id')
-      .mockReturnValue('generated-id')
+    mocks.randomUUID.mockReturnValueOnce('renew-token-request').mockReturnValue('generated-id')
 
     const wrapper = mountChatPage()
     await flushPromises()
-    await submitQuestion(wrapper, '恢复期间发送')
-    await flushPromises()
 
-    expect(wrapper.find('.error-message').exists()).toBe(false)
+    // 恢复仍挂起时 embed session 临近过期，触发续期请求。
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(mocks.exchangeEmbedToken).not.toHaveBeenCalled()
 
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'http://127.0.0.1:8300',
       data: {
         type: 'AGENTHUB_EMBED_TOKEN',
-        request_id: 'token-request-id',
-        token: makeEmbedToken('fresh-jti'),
+        request_id: 'renew-token-request',
+        token: makeEmbedToken('renewed-jti'),
       },
     }))
     await flushPromises()
@@ -607,63 +683,56 @@ describe('ChatPage', () => {
     expect(mocks.exchangeEmbedToken).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('这是历史回答')
 
+    // 旧代际的 401 晚到：必须被丢弃，不再踢登录态、不弹错、也不显示未登录提示。
     rejectOldRestore({ response: { status: 401 } })
     await flushPromises()
 
     expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.find('.hint-banner').exists()).toBe(false)
     expect(wrapper.text()).toContain('这是历史回答')
     wrapper.unmount()
   })
 
-  it('replaces a pending embed restore with the exchange generation and restores history once', async () => {
+  it('restores the deep-linked conversation once the exchange generation takes over', async () => {
     configureAuthenticatedEmbedSession()
-    let rejectOldRestore!: (reason: unknown) => void
-    mocks.getCurrentConversation
-      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
-        rejectOldRestore = reject
-      }))
-      .mockResolvedValueOnce({
-        conversation: storedConversation('fresh-conversation'),
-        messages: [storedAssistantMessage('fresh-message', [])],
-      })
-    mocks.streamChat.mockRejectedValue({ status: 401, message: 'old cookie expired' })
+    openDeepLink('conversation-1', true)
+    mocks.getConversation
+      .mockRejectedValueOnce({ response: { status: 401 } })
+      .mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([storedAssistantMessage('message-1', [])])
     mocks.exchangeEmbedToken.mockResolvedValue({
       authenticated: true,
       expires_in: 3600,
     })
     mocks.randomUUID
-      .mockReturnValueOnce('user-message-id')
-      .mockReturnValueOnce('assistant-message-id')
-      .mockReturnValueOnce('exchange-token-request')
+      .mockReturnValueOnce('unauthorized-token-request')
       .mockReturnValue('generated-id')
 
     const wrapper = mountChatPage()
     await flushPromises()
-    await submitQuestion(wrapper, '恢复期间发送')
-    await flushPromises()
 
-    const uuidCallsBeforeExchange = mocks.randomUUID.mock.calls.length
+    // 初次恢复发现 embed session 过期：请求新 token，不弹错，也不落入旧会话。
+    expect(mocks.getConversation).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+
     window.dispatchEvent(new MessageEvent('message', {
       origin: 'http://127.0.0.1:8300',
       data: {
         type: 'AGENTHUB_EMBED_TOKEN',
-        request_id: 'exchange-token-request',
-        token: makeEmbedToken('replacement-jti'),
+        request_id: 'unauthorized-token-request',
+        token: makeEmbedToken('renewed-jti'),
       },
     }))
     await flushPromises()
 
     expect(mocks.exchangeEmbedToken).toHaveBeenCalledTimes(1)
+    expect(mocks.getConversation).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('这是历史回答')
-    expect((wrapper.find('.header-icon-button').element as HTMLButtonElement).disabled).toBe(false)
-
-    rejectOldRestore({ response: { status: 401 } })
-    await flushPromises()
-
     expect(wrapper.find('.error-message').exists()).toBe(false)
-    expect(wrapper.text()).toContain('这是历史回答')
+    expect(wrapper.find('.hint-banner').exists()).toBe(false)
     expect((wrapper.find('.header-icon-button').element as HTMLButtonElement).disabled).toBe(false)
-    expect(mocks.randomUUID.mock.calls.length).toBe(uuidCallsBeforeExchange)
+    // 首次鉴权失败期间不刷新历史列表（无会话权限），换 token 成功后补刷新一次。
+    expect(mocks.listConversations).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
@@ -699,29 +768,27 @@ describe('ChatPage', () => {
   it('keeps restored workflow details collapsed until the summary is expanded', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: storedConversation(),
-      messages: [
-        storedAssistantMessage('finished-message', [
-          {
-            node_id: 'retrieval-1',
-            node_type: 'knowledge-retrieval',
-            title: '检索知识库',
-            status: 'finished',
-            elapsed_time: 0.4,
-          },
-        ]),
-        storedAssistantMessage('failed-message', [
-          {
-            node_id: 'answer-1',
-            node_type: 'code',
-            title: '生成回答',
-            status: 'failed',
-            elapsed_time: 1.2,
-          },
-        ]),
-      ],
-    })
+    openDeepLink()
+    mockStoredConversation(storedConversation(), [
+      storedAssistantMessage('finished-message', [
+        {
+          node_id: 'retrieval-1',
+          node_type: 'knowledge-retrieval',
+          title: '检索知识库',
+          status: 'finished',
+          elapsed_time: 0.4,
+        },
+      ]),
+      storedAssistantMessage('failed-message', [
+        {
+          node_id: 'answer-1',
+          node_type: 'code',
+          title: '生成回答',
+          status: 'failed',
+          elapsed_time: 1.2,
+        },
+      ]),
+    ])
 
     const wrapper = mountChatPage()
     await flushPromises()
@@ -748,30 +815,28 @@ describe('ChatPage', () => {
   it('uses message and node failure before streaming and completion', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: storedConversation(),
-      messages: [
-        storedAssistantMessage('completed-message', [
-          {
-            node_id: 'retrieval-1',
-            node_type: 'knowledge-retrieval',
-            title: '检索知识库',
-            status: 'finished',
-            elapsed_time: 0.4,
-          },
-        ]),
-        storedAssistantMessage('failed-message', [
-          {
-            node_id: 'retrieval-2',
-            node_type: 'knowledge-retrieval',
-            title: '检索知识库',
-            status: 'finished',
-            elapsed_time: 0.3,
-          },
-        ], 'FAILED'),
-        storedAssistantMessage('interrupted-message', [], 'INTERRUPTED'),
-      ],
-    })
+    openDeepLink()
+    mockStoredConversation(storedConversation(), [
+      storedAssistantMessage('completed-message', [
+        {
+          node_id: 'retrieval-1',
+          node_type: 'knowledge-retrieval',
+          title: '检索知识库',
+          status: 'finished',
+          elapsed_time: 0.4,
+        },
+      ]),
+      storedAssistantMessage('failed-message', [
+        {
+          node_id: 'retrieval-2',
+          node_type: 'knowledge-retrieval',
+          title: '检索知识库',
+          status: 'finished',
+          elapsed_time: 0.3,
+        },
+      ], 'FAILED'),
+      storedAssistantMessage('interrupted-message', [], 'INTERRUPTED'),
+    ])
 
     const wrapper = mountChatPage()
     await flushPromises()
@@ -906,47 +971,357 @@ describe('ChatPage', () => {
     wrapper.unmount()
   })
 
-  it('falls back to the current conversation when the URL conversation is missing', async () => {
+  it('restores the conversation from the URL and continues it for later messages', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.currentRoute.value = { meta: {}, query: { conversation_id: 'deleted-conversation' } }
-    mocks.getConversation.mockRejectedValue({ response: { status: 404 } })
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: storedConversation('conversation-2'),
-      messages: [storedAssistantMessage('message-1', [])],
-    })
+    openDeepLink()
+    mockStoredConversation()
+    mocks.streamChat.mockResolvedValue(undefined)
 
     const wrapper = mountChatPage()
     await flushPromises()
 
-    expect(mocks.getConversationMessages).not.toHaveBeenCalled()
-    expect(mocks.replace).toHaveBeenCalledWith({ query: {} })
-    expect(mocks.getCurrentConversation).toHaveBeenCalledWith('qa')
-    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(mocks.getConversation).toHaveBeenCalledWith('conversation-1')
+    expect(mocks.getConversationMessages).toHaveBeenCalledWith('conversation-1')
     expect(wrapper.text()).toContain('这是历史回答')
+    expect(mocks.replace).toHaveBeenCalledWith({ query: { conversation_id: 'conversation-1' } })
+
+    await submitQuestion(wrapper, '继续追问')
+    await flushPromises()
+
+    const payload = mocks.streamChat.mock.calls[0][1] as Record<string, unknown>
+    expect(payload).toMatchObject({
+      question: '继续追问',
+      conversation_id: 'conversation-1',
+    })
+    expect(payload.start_new_conversation).toBeUndefined()
     wrapper.unmount()
   })
 
-  it('enters the empty conversation state when no fallback conversation exists', async () => {
+  it('blocks sending while a deep-linked conversation is still restoring', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
-    mocks.currentRoute.value = { meta: {}, query: { conversation_id: 'deleted-conversation' } }
-    mocks.getConversation.mockRejectedValue({ response: { status: 404 } })
-    mocks.getCurrentConversation.mockResolvedValue({
-      conversation: null,
-      messages: [],
+    openDeepLink()
+    let resolveConversation!: (value: ReturnType<typeof storedConversation>) => void
+    mocks.getConversation.mockImplementation(() => new Promise((resolve) => {
+      resolveConversation = resolve
+    }))
+    mocks.getConversationMessages.mockResolvedValue([storedAssistantMessage('message-1', [])])
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    await wrapper.find('textarea').setValue('恢复期间发送')
+    await flushPromises()
+
+    // 输入框保持可编辑，但恢复未完成前发送按钮禁用，键入与点击都不得发起会话请求。
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).disabled).toBe(false)
+    expect((wrapper.find('.composer-send-button').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.find('.composer-send-button').trigger('click')
+    await flushPromises()
+    expect(mocks.streamChat).not.toHaveBeenCalled()
+
+    // 回车发送同样被 send() 入口守卫拦截（不只依赖按钮 disabled）。
+    await wrapper.find('textarea').trigger('keydown.enter')
+    await flushPromises()
+    expect(mocks.streamChat).not.toHaveBeenCalled()
+
+    resolveConversation(storedConversation())
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('这是历史回答')
+    expect(mocks.streamChat).not.toHaveBeenCalled()
+
+    // 恢复完成后恢复出的会话可正常续接。
+    await submitQuestion(wrapper, '恢复完成后再发送')
+    await flushPromises()
+
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      question: '恢复完成后再发送',
+      conversation_id: 'conversation-1',
+    })
+    expect((mocks.streamChat.mock.calls[0][1] as Record<string, unknown>).start_new_conversation).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps the conversation the user opened while a slow deep-link restore is pending', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink('conversation-1')
+    let resolveSlowRestore!: (value: ReturnType<typeof storedConversation>) => void
+    mocks.getConversation.mockImplementation((id: string) => {
+      if (id === 'conversation-1') {
+        return new Promise((resolve) => {
+          resolveSlowRestore = resolve
+        })
+      }
+      return Promise.resolve(storedConversation('conversation-2'))
+    })
+    mocks.getConversationMessages.mockResolvedValue([
+      { ...storedAssistantMessage('message-2', []), content: '第二个会话的回答' },
+    ])
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation(), { ...storedConversation('conversation-2'), title: '第二个会话' }],
+      total: 2,
+      page: 1,
+      page_size: 30,
     })
 
     const wrapper = mountChatPage()
     await flushPromises()
 
-    expect(mocks.replace).toHaveBeenCalledWith({ query: {} })
+    await wrapper.findAll('.sidebar-item')[1].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.sidebar-item.active').text()).toContain('第二个会话')
+    expect(wrapper.text()).toContain('第二个会话的回答')
+
+    // 慢到的深链恢复不得把用户点击的会话覆盖回 A。
+    resolveSlowRestore(storedConversation('conversation-1'))
+    await flushPromises()
+
+    expect(wrapper.find('.sidebar-item.active').text()).toContain('第二个会话')
+    expect(wrapper.text()).toContain('第二个会话的回答')
+    expect(wrapper.text()).not.toContain('这是历史回答')
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: { conversation_id: 'conversation-2' } })
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the conversation the user opened when a pending deep-link restore fails', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink('conversation-1')
+    let rejectSlowRestore!: (reason: unknown) => void
+    mocks.getConversation.mockImplementation((id: string) => {
+      if (id === 'conversation-1') {
+        return new Promise((_resolve, reject) => {
+          rejectSlowRestore = reject
+        })
+      }
+      return Promise.resolve(storedConversation('conversation-2'))
+    })
+    mocks.getConversationMessages.mockResolvedValue([
+      { ...storedAssistantMessage('message-2', []), content: '第二个会话的回答' },
+    ])
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation(), { ...storedConversation('conversation-2'), title: '第二个会话' }],
+      total: 2,
+      page: 1,
+      page_size: 30,
+    })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    await wrapper.findAll('.sidebar-item')[1].trigger('click')
+    await flushPromises()
+
+    rejectSlowRestore({ response: { status: 500 } })
+    await flushPromises()
+
+    // 用户已接管：不清空消息、不弹错，URL 保持用户点击的会话而不是失效的 A。
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(wrapper.text()).toContain('第二个会话的回答')
+    expect(wrapper.find('.sidebar-item.active').text()).toContain('第二个会话')
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: { conversation_id: 'conversation-2' } })
+    wrapper.unmount()
+  })
+
+  it('drops a pending history switch when the user starts a new conversation', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation()],
+      total: 1,
+      page: 1,
+      page_size: 30,
+    })
+    let resolveSwitch!: (value: ReturnType<typeof storedConversation>) => void
+    mocks.getConversation.mockImplementation(() => new Promise((resolve) => {
+      resolveSwitch = resolve
+    }))
+    mocks.getConversationMessages.mockResolvedValue([storedAssistantMessage('message-1', [])])
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    await wrapper.findAll('.sidebar-item')[0].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.sidebar-item').classes()).toContain('switching')
+
+    await wrapper.find('.header-icon-button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(wrapper.find('.sidebar-item').classes()).not.toContain('switching')
+
+    resolveSwitch(storedConversation())
+    await flushPromises()
+
+    // 慢到的历史会话响应不得落在用户刚打开的新草稿上。
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('这是历史回答')
+    expect(wrapper.findAll('.sidebar-item.active')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('clears the URL and enters a new draft when the deep-linked conversation is missing', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink('deleted-conversation')
+    mocks.getConversation.mockRejectedValue({ response: { status: 404 } })
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation('conversation-2')],
+      total: 1,
+      page: 1,
+      page_size: 30,
+    })
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: {} })
     expect(wrapper.find('.welcome-banner').exists()).toBe(true)
     expect(wrapper.find('.error-message').exists()).toBe(false)
+    // 不回退加载其他历史会话。
+    expect(mocks.getConversation).toHaveBeenCalledTimes(1)
+
+    await submitQuestion(wrapper, '失效会话后的新问题')
+    await flushPromises()
+
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      question: '失效会话后的新问题',
+      start_new_conversation: true,
+      conversation_id: undefined,
+    })
     wrapper.unmount()
   })
 
-  it('clears the session and redirects when restore is unauthorized', async () => {
+  it('enters a new draft when the deep-linked conversation belongs to another agent', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mockStoredConversation({ ...storedConversation(), agent_code: 'other-agent' })
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('这是历史回答')
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(wrapper.find('.error-message').exists()).toBe(false)
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: {} })
+
+    await submitQuestion(wrapper, '新会话问题')
+    await flushPromises()
+
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      start_new_conversation: true,
+      conversation_id: undefined,
+    })
+    wrapper.unmount()
+  })
+
+  it('enters a new draft and clears the URL after deleting the current conversation', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mockStoredConversation()
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation()],
+      total: 1,
+      page: 1,
+      page_size: 30,
+    })
+    mocks.deleteConversation.mockResolvedValue(undefined)
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('这是历史回答')
+
+    await wrapper.find('.sidebar-delete-btn').trigger('click')
+    await wrapper.find('.popconfirm-confirm').trigger('click')
+    await flushPromises()
+
+    expect(mocks.deleteConversation).toHaveBeenCalledWith('conversation-1')
+    expect(mocks.replace).toHaveBeenLastCalledWith({ query: {} })
+    expect(wrapper.find('.welcome-banner').exists()).toBe(true)
+    expect(wrapper.findAll('.sidebar-item')).toHaveLength(0)
+
+    await submitQuestion(wrapper, '删除后的新问题')
+    await flushPromises()
+
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      start_new_conversation: true,
+      conversation_id: undefined,
+    })
+    wrapper.unmount()
+  })
+
+  it('starts a new embed conversation after authentication without restoring the previous one', async () => {
+    configureAuthenticatedEmbedSession()
+    mocks.listConversations.mockResolvedValue({
+      items: [storedConversation()],
+      total: 1,
+      page: 1,
+      page_size: 30,
+    })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.embed-welcome').exists()).toBe(true)
+    expect(wrapper.findAll('.embed-guide-button')).toHaveLength(5)
+    expect(mocks.getConversation).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.sidebar-item')).toHaveLength(1)
+    // 鉴权成功后仍刷新历史列表，历史会话不因默认新会话而缺失。
+    expect(mocks.listConversations).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not overwrite local embed messages when the exchange completes', async () => {
+    configureAuthenticatedEmbedSession()
+    mockStoredConversation()
+    mocks.streamChat.mockRejectedValue({ status: 401, message: 'embed session expired' })
+    mocks.exchangeEmbedToken.mockResolvedValue({
+      authenticated: true,
+      expires_in: 3600,
+    })
+    mocks.randomUUID
+      .mockReturnValueOnce('user-message-id')
+      .mockReturnValueOnce('assistant-message-id')
+      .mockReturnValueOnce('exchange-token-request')
+      .mockReturnValue('generated-id')
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '本地新问题')
+    await flushPromises()
+
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'http://127.0.0.1:8300',
+      data: {
+        type: 'AGENTHUB_EMBED_TOKEN',
+        request_id: 'exchange-token-request',
+        token: makeEmbedToken('kept-jti'),
+      },
+    }))
+    await flushPromises()
+
+    expect(mocks.exchangeEmbedToken).toHaveBeenCalledTimes(1)
+    expect(mocks.getConversation).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('本地新问题')
+    expect(wrapper.text()).not.toContain('这是历史回答')
+    wrapper.unmount()
+  })
+
+  it('clears the session and redirects silently when restore is unauthorized', async () => {
     mocks.authState.currentUser = { name: '测试用户' }
     mocks.authState.isLoggedIn = true
     mocks.currentRoute.value = { meta: {}, query: { conversation_id: 'conversation-1' } }
@@ -955,7 +1330,8 @@ describe('ChatPage', () => {
     const wrapper = mountChatPage()
     await flushPromises()
 
-    expect(wrapper.find('.error-message').text()).toBe('抱歉，出错了')
+    // 历史恢复 401 只清理登录态并跳转，不弹“抱歉，出错了”。
+    expect(wrapper.find('.error-message').exists()).toBe(false)
     expect(mocks.clearSession).toHaveBeenCalledTimes(1)
     expect(mocks.push).toHaveBeenCalledWith('/login')
     wrapper.unmount()

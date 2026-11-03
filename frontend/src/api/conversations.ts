@@ -31,23 +31,11 @@ export interface ConversationMessage {
   updated_at: string
 }
 
-export interface ConversationWithMessages {
-  conversation: Conversation | null
-  messages: ConversationMessage[]
-}
-
 export interface ConversationPage {
   items: Conversation[]
   total: number
   page: number
   page_size: number
-}
-
-export async function getCurrentConversation(agentCode: string): Promise<ConversationWithMessages> {
-  const { data } = await http.get<APIResponse<ConversationWithMessages>>('/conversations/current', {
-    params: { agent_code: agentCode },
-  })
-  return data.data
 }
 
 export async function createConversation(agentCode: string, title?: string): Promise<Conversation> {

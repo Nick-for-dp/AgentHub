@@ -1,0 +1,131 @@
+{
+  "startedAt": "2026-11-02T08:38:39.072Z",
+  "base": "http://127.0.0.1:3410",
+  "portal": "http://127.0.0.1:8300",
+  "conversationA": "22592817-1db0-4107-a551-72e0a84db7e9",
+  "conversationB": "59c11ea9-fa1b-4a89-81f8-c09af7677b00",
+  "conversationC": "3068cc7a-4de9-4adc-97ec-63c508d8b4ef",
+  "checks": [
+    {
+      "name": "0. 登录外部客户账号",
+      "status": "PASS",
+      "evidence": "POST /auth/login -> 200"
+    },
+    {
+      "name": "1. /chat 无参数进入显示新会话且不请求 /conversations/current",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat",
+        "sidebarItems": 6,
+        "currentRequests": 0
+      }
+    },
+    {
+      "name": "2. 375×812 无参数进入同样为新会话",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat",
+        "sidebarItems": 6
+      }
+    },
+    {
+      "name": "3. 点击侧栏历史会话恢复并同步 URL",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat?conversation_id=3068cc7a-4de9-4adc-97ec-63c508d8b4ef",
+        "messages": 2
+      }
+    },
+    {
+      "name": "4. 刷新已打开会话仍恢复同一会话",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat?conversation_id=3068cc7a-4de9-4adc-97ec-63c508d8b4ef",
+        "messages": 2
+      }
+    },
+    {
+      "name": "5. ?conversation_id= 深链恢复目标会话",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat?conversation_id=22592817-1db0-4107-a551-72e0a84db7e9"
+      }
+    },
+    {
+      "name": "6. 删除当前会话后清 URL 并回到新会话",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat"
+      }
+    },
+    {
+      "name": "7. 深链恢复未完成时发送被拦截（R-027）",
+      "status": "PASS",
+      "evidence": {
+        "sendButtonDisabled": true,
+        "chatPosts": 0
+      }
+    },
+    {
+      "name": "8. 慢到恢复不覆盖用户点击的历史会话（R-030）",
+      "status": "PASS",
+      "evidence": {
+        "href": "/chat?conversation_id=59c11ea9-fa1b-4a89-81f8-c09af7677b00",
+        "active": "验收临时会话-B11月3日"
+      }
+    },
+    {
+      "name": "9. 恢复 500 晚到不清空用户已接管的会话（R-028）",
+      "status": "PASS",
+      "evidence": {
+        "messages": 2,
+        "errorBar": 0
+      }
+    },
+    {
+      "name": "10. /embed/chat 无参数进入为新会话并加载历史列表",
+      "status": "PASS",
+      "evidence": {
+        "guides": 5,
+        "messages": 0,
+        "iframeHref": "/embed/chat?agent=qa"
+      }
+    },
+    {
+      "name": "11. embed 375×812 视口仍为新会话",
+      "status": "PASS",
+      "evidence": {
+        "guides": 5
+      }
+    },
+    {
+      "name": "12. 关闭后重开 iframe 仍进入新会话",
+      "status": "PASS",
+      "evidence": {
+        "messages": 0,
+        "iframeHref": "/embed/chat?agent=qa"
+      }
+    },
+    {
+      "name": "13. 全流程未请求 /conversations/current",
+      "status": "PASS",
+      "evidence": "0 requests / 128 total"
+    }
+  ],
+  "screenshots": [
+    "01-chat-default-1366x768.png",
+    "02-chat-default-375x812.png",
+    "03-chat-history-restored.png",
+    "04-chat-refresh-restored.png",
+    "05-chat-deeplink-restored.png",
+    "06-chat-after-delete.png",
+    "07-chat-slow-restore-send-blocked.png",
+    "08-chat-slow-restore-history-click.png",
+    "09-chat-failed-restore-keeps-conversation.png",
+    "10-embed-default-1366x768.png",
+    "11-embed-default-375x812.png",
+    "12-embed-reopen-default.png"
+  ],
+  "failures": 0,
+  "finishedAt": "2026-11-02T08:38:50.643Z"
+}

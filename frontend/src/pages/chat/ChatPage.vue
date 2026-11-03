@@ -291,7 +291,7 @@
         <a-button
           type="primary"
           :loading="loading"
-          :disabled="!canChat || (!question.trim() && !speech.transcript.value)"
+          :disabled="!canChat || restoringConversation || (!question.trim() && !speech.transcript.value)"
           size="large"
           class="composer-send-button"
           @click="safeSend()"
@@ -328,7 +328,6 @@ import {
   deleteConversation,
   getConversation,
   getConversationMessages,
-  getCurrentConversation,
   listConversations,
 } from '../../api/conversations'
 import type { Conversation, ConversationMessage } from '../../api/conversations'
@@ -689,12 +688,7 @@ async function deleteConversationItem(id: string): Promise<void> {
     conversationList.value = conversationList.value.filter(item => item.id !== id)
     conversationTotal.value = Math.max(0, conversationTotal.value - 1)
     if (conversationId.value === id) {
-      conversationId.value = null
-      conversationTitle.value = ''
-      messages.value = []
-      expandedSteps.value = {}
-      startNewConversation.value = true
-      syncConversationUrl(null)
+      resetToNewDraft()
     }
   } catch {
     // 辅助历史操作失败不阻断当前对话，保留原列表与当前会话。
@@ -738,8 +732,48 @@ async function switchConversation(id: string): Promise<void> {
   }
 }
 
-async function restoreCurrentConversation(authGeneration?: number): Promise<void> {
+function readRouteConversationId(): string | null {
+  const routeConversationId = router.currentRoute.value.query.conversation_id
+  if (typeof routeConversationId !== 'string' || !routeConversationId) return null
+  return routeConversationId
+}
+
+/**
+ * 回到新会话草稿：清空本地会话状态与 URL 参数，并让在途恢复、在途切换失效。
+ * 新会话只在首条消息发送时才通过 start_new_conversation=true 创建服务端会话。
+ */
+function resetToNewDraft(): void {
+  conversationRestoreSeq += 1
+  // 同时让在途的“切换历史会话”失效，避免用户点 + 后被慢到的历史会话响应拉回去。
+  switchRequestSeq += 1
+  switchingConversationId.value = null
+  startNewConversation.value = true
+  conversationId.value = null
+  conversationTitle.value = ''
+  messages.value = []
+  expandedSteps.value = {}
+  restoringConversation.value = false
+  // URL 本来就没有 conversation_id 时不做多余导航，避免每次进入都触发一次路由守卫。
+  if (router.currentRoute.value.query.conversation_id !== undefined) {
+    syncConversationUrl(null)
+  }
+}
+
+/**
+ * 按 URL 初始化会话：URL 不带 conversation_id 时直接进入新会话草稿且不发任何请求；
+ * 只有显式入口（点击历史会话后写入的 URL、深链、刷新当前会话）才恢复目标会话。
+ *
+ * @param authGeneration embed 鉴权代际；换 token 后旧代际的恢复结果必须丢弃。
+ */
+async function initConversationFromRoute(authGeneration?: number): Promise<void> {
   if (!hasConversationAccess.value) return
+  // 本地已有对话（例如换 token 期间用户已发消息或已收到流）时不覆盖当前内容。
+  if (messages.value.length > 0) return
+  const requestedId = readRouteConversationId()
+  if (!requestedId) {
+    resetToNewDraft()
+    return
+  }
   const requestSeq = ++conversationRestoreSeq
   const isStale = () => (
     requestSeq !== conversationRestoreSeq
@@ -747,54 +781,40 @@ async function restoreCurrentConversation(authGeneration?: number): Promise<void
   )
   restoringConversation.value = true
   try {
-    const routeConversationId = router.currentRoute.value.query.conversation_id
-    const requestedId = typeof routeConversationId === 'string' ? routeConversationId : null
-    let current: Conversation | null = null
-    let storedMessages: ConversationMessage[] = []
-    if (requestedId) {
-      try {
-        current = await getConversation(requestedId)
-        if (isStale()) return
-        storedMessages = await getConversationMessages(requestedId)
-        if (isStale()) return
-      } catch (err) {
-        // URL 残留已删除/不存在的会话 ID 时静默回退，与后端 ensure_active_conversation
-        // 的失效 ID 回退契约保持一致；其余错误（403、网络错误等）继续交给外层兜底。
-        if (isStale()) return
-        if (getHttpStatus(err) !== 404) throw err
-        syncConversationUrl(null)
-      }
-    }
-    if (!current) {
-      const currentState = await getCurrentConversation(agentCode.value)
-      if (isStale()) return
-      current = currentState.conversation
-      storedMessages = currentState.messages
-    }
-    if (current && current.agent_code !== agentCode.value) {
-      syncConversationUrl(null)
-      const currentState = await getCurrentConversation(agentCode.value)
-      if (isStale()) return
-      current = currentState.conversation
-      storedMessages = currentState.messages
-    }
+    const [conversation, storedMessages] = await Promise.all([
+      getConversation(requestedId),
+      getConversationMessages(requestedId),
+    ])
     if (isStale()) return
-    conversationId.value = current?.id ?? null
-    conversationTitle.value = current?.title ?? ''
+    // 恢复期间用户已点击其他历史会话（本地已有消息）：放弃本次恢复，不覆盖用户显式操作。
+    if (messages.value.length > 0) return
+    if (conversation.agent_code !== agentCode.value) {
+      // Agent 不匹配视为失效会话，避免把其他 Agent 的上下文带进当前对话。
+      resetToNewDraft()
+      return
+    }
+    conversationId.value = conversation.id
+    conversationTitle.value = conversation.title
     messages.value = storedMessages
       .map(mapConversationMessage)
       .filter((item): item is Message => item !== null)
     expandedSteps.value = {}
     startNewConversation.value = false
-    syncConversationUrl(conversationId.value)
+    syncConversationUrl(conversation.id)
     await scrollBottom()
   } catch (err) {
     if (isStale()) return
+    // 用户已在恢复期间接管当前对话（切到别的历史会话）：不重置、不弹错，
+    // 只清理仍指向失效目标的 URL，避免把用户刚打开的会话清成草稿。
+    if (messages.value.length > 0) {
+      if (readRouteConversationId() === requestedId) syncConversationUrl(null)
+      return
+    }
     const status = getHttpStatus(err)
     if (status === 401 && !isEmbedMode.value) {
-      // 登录态过期：与 send() 对齐，清理失效登录态并跳转登录页
+      // 登录态过期：清理失效登录态并跳转登录页；跳转本身就是用户可理解的反馈，
+      // 历史会话恢复失败不再额外弹“抱歉，出错了”。
       auth.clearSession()
-      errorMsg.value = USER_ERROR_MESSAGE
       router.push('/login')
     } else if (status === 401 && isEmbedMode.value) {
       setEmbedSessionActive(false)
@@ -803,16 +823,14 @@ async function restoreCurrentConversation(authGeneration?: number): Promise<void
       clearEmbedRenewTimer()
       requestEmbedToken('unauthorized')
     } else {
-      // 初始恢复失败优先回退空会话；已有消息时保留当前可用对话。
-      if (messages.value.length === 0) {
-        conversationId.value = null
-        conversationTitle.value = ''
-        expandedSteps.value = {}
-        syncConversationUrl(null)
-      }
+      // 404（会话已删除或不存在）、500、网络错误统一回到新会话草稿，
+      // 同时清除失效的 URL 参数；不弹错，也不回退加载其他历史会话。
+      resetToNewDraft()
     }
   } finally {
-    if (!isStale()) {
+    // 只有最新一次恢复请求才能收起加载态：代际失效但没有新请求接管时同样要停止加载，
+    // 否则换 token 后用户会一直卡在“正在恢复对话”。
+    if (requestSeq === conversationRestoreSeq) {
       restoringConversation.value = false
     }
   }
@@ -821,12 +839,7 @@ async function restoreCurrentConversation(authGeneration?: number): Promise<void
 function handleNewConversation(): void {
   if (loading.value || !hasConversationAccess.value) return
   errorMsg.value = ''
-  startNewConversation.value = true
-  conversationId.value = null
-  conversationTitle.value = ''
-  messages.value = []
-  expandedSteps.value = {}
-  syncConversationUrl(null)
+  resetToNewDraft()
   void scrollBottom()
   if (usesSidebarDrawer.value) {
     sidebarVisible.value = false
@@ -1113,7 +1126,7 @@ onMounted(() => {
       if (result === 'needs-token') requestEmbedToken('initial')
     })
   } else {
-    void restoreCurrentConversation()
+    void initConversationFromRoute()
     if (auth.isLoggedIn) {
       void refreshConversationList()
     }
@@ -1257,7 +1270,7 @@ async function restoreEmbedSession(): Promise<EmbedSessionRestoreResult> {
     setEmbedSessionActive(session.authenticated)
     if (session.authenticated) {
       scheduleEmbedRenew(session.expires_in)
-      await restoreCurrentConversation(generation)
+      await initConversationFromRoute(generation)
       if (generation !== embedAuthGeneration) return 'stale'
       await refreshConversationList()
       return 'authenticated'
@@ -1284,9 +1297,6 @@ async function activateEmbedSession(token: string): Promise<void> {
     return
   }
   consumedEmbedTokenJtis.add(tokenJti)
-  const shouldRestoreSession = (
-    !hasConversationAccess.value || restoringConversation.value
-  )
   const generation = ++embedAuthGeneration
   embedExchangeInFlight = true
   try {
@@ -1297,11 +1307,12 @@ async function activateEmbedSession(token: string): Promise<void> {
     embedAuthExpired.value = false
     setEmbedSessionActive(true)
     scheduleEmbedRenew(resp.expires_in)
-    if (shouldRestoreSession) {
-      await restoreCurrentConversation(generation)
+    // 只“补恢复”：本地已有消息时保留用户进行中的对话，不覆盖成历史会话。
+    if (messages.value.length === 0) {
+      await initConversationFromRoute(generation)
       if (generation !== embedAuthGeneration) return
-      await refreshConversationList()
     }
+    await refreshConversationList()
   } catch {
     if (generation !== embedAuthGeneration) return
     setEmbedSessionActive(false)
@@ -1322,8 +1333,6 @@ async function activateEmbedSession(token: string): Promise<void> {
 
 async function clearEmbedSession(): Promise<void> {
   embedAuthGeneration += 1
-  conversationRestoreSeq += 1
-  restoringConversation.value = false
   setEmbedSessionActive(false)
   pendingEmbedTokenRequestId = ''
   queuedEmbedToken = ''
@@ -1331,11 +1340,8 @@ async function clearEmbedSession(): Promise<void> {
   clearEmbedRenewTimer()
   embedSessionReady.value = false
   embedAuthExpired.value = true
-  messages.value = []
   conversationList.value = []
-  conversationId.value = null
-  conversationTitle.value = ''
-  startNewConversation.value = false
+  resetToNewDraft()
   await logoutEmbedSession()
 }
 
@@ -1362,12 +1368,16 @@ function handleEmbedMessage(event: MessageEvent): void {
 async function send(presetQuestion?: string) {
   const current = (presetQuestion ?? (question.value || speech.transcript.value)).trim()
   if (!current || loading.value || !canChat.value) return
-  if (presetQuestion && restoringConversation.value) return
+  // 会话恢复未完成时禁止发送：此时本地还没有 conversationId，发送会按新会话创建 B，
+  // 恢复响应晚到又会覆盖 B 的消息和 URL。用户可点 + 主动取消恢复后再发送。
+  if (restoringConversation.value) return
   if (!presetQuestion) {
     question.value = current
   }
   speech.clearTranscript()
-  const shouldStartNewConversation = startNewConversation.value
+  // 只要本地没有会话（新草稿或 URL 会话恢复失败），首条消息都必须显式要求新建会话，
+  // 否则后端 ensure_active_conversation 会把消息接到最近一次旧会话上。
+  const shouldStartNewConversation = startNewConversation.value || !conversationId.value
 
   errorMsg.value = ''
   thoughtOpen.value = true
