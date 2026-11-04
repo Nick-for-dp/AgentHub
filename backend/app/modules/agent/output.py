@@ -10,7 +10,11 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+# 推荐追问的平台侧上限：最多 3 条、单条最多 60 字（与 ADR-024 一致）。
+MAX_SUGGESTED_QUESTIONS = 3
+MAX_SUGGESTED_QUESTION_LENGTH = 60
 
 
 class AgentFollowupDecision(BaseModel):
@@ -38,6 +42,32 @@ class NormalizedAgentOutput(BaseModel):
     text: str
     lead_deltas: list[dict[str, Any]] = Field(default_factory=list)
     followup_decision: AgentFollowupDecision = Field(default_factory=AgentFollowupDecision)
+    suggested_questions: list[str] = Field(default_factory=list)
+
+    @field_validator("suggested_questions", mode="before")
+    @classmethod
+    def _normalize_suggested_questions(cls, value: Any) -> list[str]:
+        """统一收敛推荐追问：仅保留字符串、去空白、截断、去重、最多 3 条。
+
+        这是全平台唯一不变量，所有 handler 共用：即使 provider 工作流被替换或
+        prompt 漂移，平台输出契约仍然稳定。顺序是先截断再去重，避免长文本被
+        截成相同前缀后仍重复展示。
+        """
+        if not isinstance(value, list):
+            return []
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()[:MAX_SUGGESTED_QUESTION_LENGTH]
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            normalized.append(text)
+            if len(normalized) == MAX_SUGGESTED_QUESTIONS:
+                break
+        return normalized
 
     def to_public_dict(self) -> dict[str, Any]:
         """生成写入调用记录快照和前端可读的公开字典。"""
@@ -45,4 +75,5 @@ class NormalizedAgentOutput(BaseModel):
             "text": self.text,
             "lead_deltas": self.lead_deltas,
             "followup_decision": self.followup_decision.model_dump(),
+            "suggested_questions": self.suggested_questions,
         }

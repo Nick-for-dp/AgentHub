@@ -221,6 +221,9 @@ class ConversationService:
         # 否则后续 ConversationMessageRead 校验会失败导致读取接口 500。
         if "steps" in update_data and update_data["steps"] is None:
             update_data["steps"] = []
+        # 推荐追问同理：显式 None 归一为空列表，避免读接口校验 500。
+        if "suggested_questions" in update_data and update_data["suggested_questions"] is None:
+            update_data["suggested_questions"] = []
         for field, value in update_data.items():
             setattr(message, field, value)
         self.repository.save_message(message)

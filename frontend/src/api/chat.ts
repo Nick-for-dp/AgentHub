@@ -22,6 +22,8 @@ export interface StreamEvent {
   message_id?: string
   event?: string
   message?: string
+  /** 平台推荐追问：仅成功路径、非空时下发，位置在 done 之前。 */
+  suggested_questions?: string[]
   /** Dify workflow 节点事件数据（含 node_retry 重试状态） */
   node?: {
     event?: string

@@ -18,6 +18,7 @@ class NormalizedDifyOutput(BaseModel):
     text: str
     lead_deltas: list[dict[str, Any]] = Field(default_factory=list)
     followup_decision: NormalizedFollowupDecision = Field(default_factory=NormalizedFollowupDecision)
+    suggested_questions: list[str] = Field(default_factory=list)
     raw: Any = None
     parsed: bool = True
 
@@ -26,6 +27,7 @@ class NormalizedDifyOutput(BaseModel):
             "text": self.text,
             "lead_deltas": self.lead_deltas,
             "followup_decision": self.followup_decision.model_dump(),
+            "suggested_questions": self.suggested_questions,
         }
 
 
@@ -66,6 +68,7 @@ def _normalize_from_mapping(data: dict[str, Any], raw_output: Any) -> Normalized
                 "text" in parsed_candidate
                 or "lead_deltas" in parsed_candidate
                 or "followup_decision" in parsed_candidate
+                or "suggested_questions" in parsed_candidate
             ):
                 nested = {**nested, **parsed_candidate}
                 break
@@ -93,6 +96,7 @@ def _normalize_from_mapping(data: dict[str, Any], raw_output: Any) -> Normalized
             followup_hint=_coerce_optional_str(followup.get("followup_hint")),
             reason=str(followup.get("reason") or ""),
         ),
+        suggested_questions=_parse_suggested_questions(nested.get("suggested_questions")),
         raw=raw_output,
         parsed=True,
     )
@@ -141,3 +145,18 @@ def _coerce_optional_str(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _parse_suggested_questions(value: Any) -> list[str]:
+    """把 provider 输出的建议问题宽松解析为字符串列表。
+
+    只做“能否解析成字符串数组”的判断，不做去重/限条数/截断——这些平台不变量
+    统一由 ``NormalizedAgentOutput`` 收敛，避免两处规则漂移。字符串化的数组
+    （如 ``'["a","b"]'``）也尝试还原，解析失败按空数组处理。
+    """
+    if isinstance(value, str):
+        parsed = _parse_possible_json(value)
+        value = parsed if isinstance(parsed, list) else None
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]

@@ -226,6 +226,7 @@ class QaChatHandler:
                 followup_hint=dify_output.followup_decision.followup_hint,
                 reason=dify_output.followup_decision.reason,
             ),
+            suggested_questions=dify_output.suggested_questions,
         )
 
     def _reset(self) -> None:

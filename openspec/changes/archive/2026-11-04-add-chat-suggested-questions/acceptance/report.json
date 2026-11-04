@@ -1,0 +1,89 @@
+{
+  "startedAt": "2026-11-03T03:03:23.481Z",
+  "checks": [
+    {
+      "name": "0. 登录外部客户账号",
+      "status": "PASS",
+      "evidence": "POST /auth/login -> 200"
+    },
+    {
+      "name": "1. 业务问答回答下方展示推荐追问",
+      "status": "PASS",
+      "evidence": {
+        "count": 3,
+        "texts": [
+          "金华仓库能提供哪些加工服务？",
+          "货物进出库需要办理什么手续？",
+          "仓储和运输可以一起安排吗？"
+        ]
+      }
+    },
+    {
+      "name": "2. 工作流步骤不展示推荐问题节点",
+      "status": "PASS",
+      "evidence": {
+        "steps": [
+          "模板转换",
+          "意图识别与提问润色",
+          "线索抽取与归因",
+          "检索知识库",
+          "解析知识库返回结果",
+          "汇总知识库信息",
+          "追问判断器",
+          "回复内容聚合",
+          "收尾编排",
+          "输出聚合节点"
+        ]
+      }
+    },
+    {
+      "name": "3. 点击推荐追问直接发送且旧按钮立即消失",
+      "status": "PASS",
+      "evidence": {
+        "previousButtons": 3,
+        "question": "金华仓库能提供哪些加工服务？",
+        "newButtons": 3
+      }
+    },
+    {
+      "name": "4. 刷新后历史会话仍展示推荐追问",
+      "status": "PASS",
+      "evidence": {
+        "count": 3,
+        "href": "/chat?conversation_id=01a19f5c-9a77-7e99-9cdb-3f51d3ab7726"
+      }
+    },
+    {
+      "name": "5. fallback 路由静态建议同样展示",
+      "status": "PASS",
+      "evidence": {
+        "texts": [
+          "你们主要提供哪些物流服务？",
+          "仓储服务怎么合作？",
+          "运输服务覆盖哪些区域？"
+        ]
+      }
+    },
+    {
+      "name": "6. 375×812 视口按钮不溢出",
+      "status": "PASS",
+      "evidence": {
+        "viewport": 375,
+        "scrollWidth": 375,
+        "buttonWidth": 289,
+        "suggestionsWidth": 289,
+        "messageWidth": 323
+      }
+    }
+  ],
+  "screenshots": [
+    "01-suggested-questions-1366x768.png",
+    "02-workflow-steps-1366x768.png",
+    "03-second-round-suggestions.png",
+    "04-history-restored-suggestions.png",
+    "05-fallback-suggestions.png",
+    "06-suggested-questions-375x812.png"
+  ],
+  "failures": 0,
+  "finishedAt": "2026-11-03T03:04:04.616Z"
+}

@@ -225,6 +225,24 @@
           <template v-else>
             {{ msg.content }}
           </template>
+          <!-- 推荐追问：仅最新一条已完成回答下方展示，点击直接继续提问 -->
+          <div
+            v-if="shouldShowSuggestedQuestions(msg)"
+            class="suggested-questions"
+            role="group"
+            aria-label="推荐追问"
+          >
+            <button
+              v-for="item in msg.suggestedQuestions"
+              :key="item"
+              type="button"
+              class="suggested-question-button"
+              :disabled="loading || restoringConversation || !canChat"
+              @click="safeSend(item)"
+            >
+              {{ item }}
+            </button>
+          </div>
           <!-- 语音播报按钮 -->
           <div
             v-if="msg.role === 'assistant' && msg.content && synth.isSupported.value"
@@ -424,6 +442,9 @@ function getStepMeta(node: { node_type?: string; title?: string }): { emoji: str
     || title.includes('智能问答回复')
     || title.includes('直接回复')
   ) return null
+  // 「推荐问题生成」「推荐问题生成兜底」属 Dify 内部节点：客户可见步骤与历史恢复
+  // 明细都不展示，调用记录 node_trace 仍保留（展示隐藏、审计保留）。
+  if (title.includes('推荐问题')) return null
   // 按标题关键词匹配
   if (title.includes('意图') || title.includes('识别')) return { emoji: '🎯', color: '#722ed1' }
   if (title.includes('润色') || title.includes('改写') || title.includes('重写')) return { emoji: '✨', color: '#fa8c16' }
@@ -446,6 +467,7 @@ interface Message {
   displayContent: string | null
   displayThought: string
   steps: Step[]
+  suggestedQuestions: string[]
   isStreaming: boolean
 }
 
@@ -553,6 +575,7 @@ function mapConversationMessage(item: ConversationMessage): Message | null {
     displayContent: role === 'assistant' ? item.content : '',
     displayThought: item.thought || '',
     steps: role === 'assistant' ? buildStoredSteps(item.steps) : [],
+    suggestedQuestions: role === 'assistant' ? item.suggested_questions ?? [] : [],
     isStreaming: false,
   }
 }
@@ -633,6 +656,28 @@ function syncConversationUrl(id: string | null): void {
     delete query.conversation_id
   }
   void router.replace({ query })
+}
+
+/**
+ * 推荐追问的展示条件：该消息是**列表最后一条消息**、assistant、已完成、非流式、
+ * 打字机结束、建议非空。
+ *
+ * 判定必须落在“列表最后一条消息”而不是“最后一条 assistant 消息”：
+ * - 用户发出新一轮问题后，新回答还在流式（或已失败）时，旧按钮要立即消失；
+ * - 发送失败且空 assistant 消息被移除后，列表末尾是 user 消息，上一条回答的按钮
+ *   不得重新出现（否则会和错误提示同屏，误导用户）。
+ * 打字机结束后再展示，避免按钮边打字边插入造成布局跳动。
+ */
+function shouldShowSuggestedQuestions(message: Message): boolean {
+  const lastMessage = messages.value[messages.value.length - 1]
+  return (
+    message.role === 'assistant'
+    && lastMessage?.id === message.id
+    && !message.isStreaming
+    && message.status === 'COMPLETED'
+    && message.displayContent === message.content
+    && message.suggestedQuestions.length > 0
+  )
 }
 
 function formatTime(isoString: string): string {
@@ -1400,6 +1445,7 @@ async function send(presetQuestion?: string) {
     displayContent: '',
     displayThought: '',
     steps: [],
+    suggestedQuestions: [],
     isStreaming: false,
   }
   const assistantMsg: Message = {
@@ -1411,6 +1457,7 @@ async function send(presetQuestion?: string) {
     displayContent: '',
     displayThought: '',
     steps: [],
+    suggestedQuestions: [],
     isStreaming: true,
   }
   messages.value.push(userMsg, assistantMsg)
@@ -1446,6 +1493,10 @@ async function send(presetQuestion?: string) {
         }
         if (event.answer) {
           assistantMsg.content += event.answer
+        }
+        // 推荐追问事件在 done 之前下发，空数组时后端不发事件。
+        if (event.suggested_questions) {
+          assistantMsg.suggestedQuestions = event.suggested_questions
         }
         if (event.conversation_id) {
           conversationId.value = event.conversation_id
@@ -2268,6 +2319,46 @@ async function send(presetQuestion?: string) {
   margin: 1em 0;
 }
 
+/* ---- 推荐追问 ---- */
+.suggested-questions {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.suggested-question-button {
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--color-primary-border);
+  border-radius: 8px;
+  background: #f8fcff;
+  color: var(--color-text-primary);
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.suggested-question-button:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: var(--color-primary-bg);
+}
+
+.suggested-question-button:focus-visible {
+  border-color: var(--color-primary);
+  outline: 3px solid rgba(0, 122, 204, 0.16);
+  outline-offset: 2px;
+}
+
+.suggested-question-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 /* ---- 语音播报 ---- */
 .speech-actions {
   margin-top: 6px;
@@ -2427,6 +2518,15 @@ async function send(presetQuestion?: string) {
 
   .message {
     max-width: 92%;
+  }
+
+  /* 窄屏下推荐追问占满气泡可用宽度，避免长问题挤压或溢出。 */
+  .suggested-questions {
+    align-items: stretch;
+  }
+
+  .suggested-question-button {
+    width: 100%;
   }
 
   .composer {

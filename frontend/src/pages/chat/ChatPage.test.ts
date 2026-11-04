@@ -1336,4 +1336,241 @@ describe('ChatPage', () => {
     expect(mocks.push).toHaveBeenCalledWith('/login')
     wrapper.unmount()
   })
+
+  it('shows suggested questions under the latest completed answer and sends on click', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.streamChat.mockImplementation(
+      async (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({ answer: '回答正文' })
+        onEvent({
+          event: 'suggested_questions',
+          suggested_questions: ['还有别的仓库吗？', '能开发票吗？'],
+        })
+        onEvent({ event: 'done' })
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '金华有仓库吗？')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    const buttons = wrapper.findAll('.suggested-question-button')
+    expect(buttons).toHaveLength(2)
+    expect(buttons.map(button => button.text())).toEqual(['还有别的仓库吗？', '能开发票吗？'])
+
+    await buttons[0].trigger('click')
+    await flushPromises()
+
+    expect(mocks.streamChat).toHaveBeenCalledTimes(2)
+    expect(mocks.streamChat.mock.calls[1][1]).toMatchObject({ question: '还有别的仓库吗？' })
+    // 点击建议不预填输入框，走的是现有发送链路。
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('hides suggested questions while the answer is still streaming', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    let resolveStream!: () => void
+    mocks.streamChat.mockImplementation(
+      async (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({ answer: '回答正文' })
+        onEvent({ event: 'suggested_questions', suggested_questions: ['还有别的仓库吗？'] })
+        await new Promise<void>((resolve) => {
+          resolveStream = resolve
+        })
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '问题')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(0)
+
+    resolveStream()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('hides suggested questions when the answer fails', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.streamChat.mockImplementation(
+      async (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({ answer: '回答正文' })
+        onEvent({ event: 'suggested_questions', suggested_questions: ['还有别的仓库吗？'] })
+        throw { status: 500, message: 'stream failed' }
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '问题')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    expect(wrapper.find('.error-message').exists()).toBe(true)
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('hides previous suggestions when a new send fails before producing output', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mocks.getConversation.mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([
+      { ...storedAssistantMessage('message-1', []), suggested_questions: ['历史建议问题'] },
+    ])
+    mocks.streamChat.mockRejectedValue({ status: 500, message: 'stream failed' })
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(1)
+
+    await submitQuestion(wrapper, '新问题')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    // 空 assistant 被移除后列表末尾是 user 消息：上一条回答的建议不得重新出现。
+    expect(wrapper.find('.error-message').exists()).toBe(true)
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('hides suggested questions when the answer has none', async () => {
+    vi.useFakeTimers()
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    mocks.streamChat.mockImplementation(
+      async (
+        _agentCode: string,
+        _payload: unknown,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        onEvent({ answer: '回答正文' })
+        onEvent({ event: 'done' })
+      },
+    )
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+    await submitQuestion(wrapper, '问题')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+
+    expect(wrapper.findAll('.suggested-question-button')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('only shows suggested questions for the latest answer', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mocks.getConversation.mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([
+      { ...storedAssistantMessage('old-message', []), suggested_questions: ['旧问题'] },
+      { ...storedAssistantMessage('new-message', []), suggested_questions: ['新问题'] },
+    ])
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const buttons = wrapper.findAll('.suggested-question-button')
+    expect(buttons).toHaveLength(1)
+    expect(buttons[0].text()).toBe('新问题')
+    wrapper.unmount()
+  })
+
+  it('restores suggested questions from history and sends on click', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mocks.getConversation.mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([
+      { ...storedAssistantMessage('message-1', []), suggested_questions: ['历史建议问题'] },
+    ])
+    mocks.streamChat.mockResolvedValue(undefined)
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    const buttons = wrapper.findAll('.suggested-question-button')
+    expect(buttons).toHaveLength(1)
+
+    await buttons[0].trigger('click')
+    await flushPromises()
+
+    expect(mocks.streamChat).toHaveBeenCalledTimes(1)
+    expect(mocks.streamChat.mock.calls[0][1]).toMatchObject({
+      question: '历史建议问题',
+      conversation_id: 'conversation-1',
+    })
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('hides the provider suggestion-step nodes from the visible workflow', async () => {
+    mocks.authState.currentUser = { name: '测试用户' }
+    mocks.authState.isLoggedIn = true
+    openDeepLink()
+    mocks.getConversation.mockResolvedValue(storedConversation())
+    mocks.getConversationMessages.mockResolvedValue([
+      storedAssistantMessage('message-1', [
+        {
+          node_id: 'retrieval-1',
+          node_type: 'knowledge-retrieval',
+          title: '检索知识库',
+          status: 'finished',
+          elapsed_time: 0.4,
+        },
+        { node_id: 'suggest-1', node_type: 'llm', title: '推荐问题生成', status: 'finished' },
+        { node_id: 'suggest-2', node_type: 'code', title: '推荐问题生成兜底', status: 'finished' },
+      ]),
+    ])
+
+    const wrapper = mountChatPage()
+    await flushPromises()
+
+    expect(wrapper.find('.workflow-count').text()).toBe('1 步')
+
+    await wrapper.find('.workflow-summary').trigger('click')
+    await nextTick()
+
+    const stepTitles = wrapper.findAll('.step-title').map(step => step.text())
+    expect(stepTitles).toEqual(['检索知识库'])
+    wrapper.unmount()
+  })
 })

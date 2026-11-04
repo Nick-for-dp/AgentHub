@@ -160,6 +160,7 @@ async def chat(
                 latency_ms=_latency_ms(),
             )
             invocation_service.finish_record(record.id, finish)
+            suggested_questions = finish.output.get("suggested_questions") or []
             if assistant_message is not None:
                 conversation_service.update_message(
                     assistant_message,
@@ -167,11 +168,16 @@ async def chat(
                         content=finish.output.get("answer", ""),
                         thought="".join(handler._thought_parts) or None,
                         steps=handler._node_trace,
+                        suggested_questions=suggested_questions,
                         provider_message_id=handler._provider_message_id,
                         invocation_record_id=record.id,
                         status=ConversationMessageStatus.COMPLETED,
                     ),
                 )
+            # 建议事件必须在 done 之前、assistant 消息落库之后发送：前端先拿到建议，
+            # 再随 done 结束流；空数组不发事件，旧消费方忽略未知事件即可。
+            if suggested_questions:
+                yield f"data: {json.dumps({'event': 'suggested_questions', 'suggested_questions': suggested_questions}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'event': 'done'}, ensure_ascii=False)}\n\n"
 
         except asyncio.CancelledError:

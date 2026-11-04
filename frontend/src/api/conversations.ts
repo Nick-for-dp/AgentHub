@@ -24,6 +24,7 @@ export interface ConversationMessage {
   content: string
   thought?: string
   steps: Array<Record<string, unknown>>
+  suggested_questions?: string[]
   provider_message_id?: string
   invocation_record_id?: string
   status: string

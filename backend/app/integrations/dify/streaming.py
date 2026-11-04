@@ -44,8 +44,12 @@ def parse_sse_lines(line: str) -> DifyChatChunk | None:
     workflow_outputs_from_answer = None
     if isinstance(answer, str):
         normalized_answer = normalize_dify_final_output(answer)
+        # 只要有任一平台字段被解析出来，就说明这是结构化输出：把 answer 换成纯文本，
+        # 否则用户会在气泡里看到原始 JSON。suggested_questions 也算结构化信号。
         if normalized_answer.parsed and (
-            normalized_answer.lead_deltas or normalized_answer.followup_decision.reason
+            normalized_answer.lead_deltas
+            or normalized_answer.followup_decision.reason
+            or normalized_answer.suggested_questions
         ):
             answer = normalized_answer.text
             workflow_outputs_from_answer = normalized_answer.to_public_dict()

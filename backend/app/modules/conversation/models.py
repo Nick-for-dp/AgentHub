@@ -45,6 +45,8 @@ class ConversationMessage(IDMixin, Base):
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
     thought: Mapped[str | None] = mapped_column(Text, nullable=True)
     steps: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    # 推荐追问是单条 assistant 消息的展示属性，生命周期与消息一致，不单建表。
+    suggested_questions: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     provider_message_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     invocation_record_id: Mapped[str | None] = mapped_column(
         ForeignKey("agent_invocation_record.id"),
