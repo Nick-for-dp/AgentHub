@@ -1,0 +1,21 @@
+# 每日 03:40（北京时间）执行 CRM 线索增量推送。
+#
+# 首次历史补推完成后启用即可；提前启用也不会推历史：
+#   daily 在 backfill 自动写入完成标记前会拒绝执行。
+#   sudo systemctl enable --now agenthub-crm-push.timer
+# 停用：
+#   sudo systemctl disable --now agenthub-crm-push.timer
+#
+# Persistent=true：服务器停机错过执行时间后，恢复时补跑一次。
+
+[Unit]
+Description=Daily AgentHub CRM lead push
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 Asia/Shanghai
+Persistent=true
+AccuracySec=1min
+Unit=agenthub-crm-push.service
+
+[Install]
+WantedBy=timers.target

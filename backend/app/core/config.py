@@ -1,7 +1,9 @@
 from functools import lru_cache
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.enums import LeadStatus
 
 
 DEV_EMBED_EXTERNAL_TOKEN_SECRET = "dev-industrial-embed-token-secret-change-me"
@@ -20,6 +22,8 @@ INSECURE_EMBED_SECRET_VALUES = frozenset(
 INSECURE_EMBED_SECRET_MARKERS = ("change-me", "changeme", "dev-", "dev_", "example", "placeholder")
 DEFAULT_AUTH_COOKIE_NAME = "agenthub_session"
 DEFAULT_EMBED_SESSION_COOKIE_NAME = "agenthub_embed_session"
+CRM_TEST_BASE_URL = "https://crmtest.zjmi56.com"
+CRM_PRODUCTION_BASE_URL = "https://crm.zjmi56.com"
 
 
 class Settings(BaseSettings):
@@ -77,6 +81,20 @@ class Settings(BaseSettings):
     volc_tts_speaker: str | None = None
     volc_tts_audio_format: str = "mp3"
     volc_tts_sample_rate: int = 24000
+    # CRM 线索推送：默认关闭，避免部署后意外外发；只允许官方测试或正式地址。
+    crm_push_enabled: bool = False
+    crm_base_url: str | None = None
+    crm_client_id: str | None = None
+    crm_client_secret: SecretStr | None = None
+    crm_user_id: str | None = None
+    crm_department_id: str | None = None
+    crm_allowed_lead_statuses: str = "PROVISIONAL,IDENTIFIED,QUALIFIED"
+    crm_request_timeout_seconds: float = Field(default=20.0, gt=0)
+    crm_max_attempts: int = Field(default=5, ge=1, le=20)
+    crm_retry_delay_seconds: int = Field(default=86400, ge=60, le=604800)
+    crm_lease_seconds: int = Field(default=120, ge=30, le=3600)
+    crm_uncertain_rearm_grace_seconds: int = Field(default=300, ge=60, le=86400)
+    crm_batch_limit: int = Field(default=50, ge=1, le=1000)
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(
@@ -84,6 +102,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        # 配置校验失败时 Pydantic 默认会回显整个输入，可能带出 CRM 客户端密钥。
+        hide_input_in_errors=True,
     )
 
     @property
@@ -107,6 +127,14 @@ class Settings(BaseSettings):
             return []
         return [origin.strip() for origin in self.cors_allowed_origins.split(",") if origin.strip()]
 
+    @property
+    def crm_allowed_lead_status_list(self) -> list[str]:
+        return [
+            status.strip().upper()
+            for status in self.crm_allowed_lead_statuses.split(",")
+            if status.strip()
+        ]
+
     @model_validator(mode="after")
     def validate_cookie_names_and_production_secrets(self) -> "Settings":
         """校验 Cookie 名合法性，生产环境强校验关键密钥。
@@ -125,16 +153,83 @@ class Settings(BaseSettings):
             )
 
         if self.environment.strip().lower() not in PRODUCTION_ENVIRONMENTS:
-            return self
+            pass
+        else:
+            _validate_production_secret("API_KEY_SIGNING_SECRET", self.api_key_signing_secret)
+            _validate_production_secret("AUTH_TOKEN_SECRET", self.auth_token_secret)
+            if self.embed_enabled:
+                _validate_production_secret(
+                    "EMBED_EXTERNAL_TOKEN_SECRET",
+                    self.embed_external_token_secret,
+                )
 
-        _validate_production_secret("API_KEY_SIGNING_SECRET", self.api_key_signing_secret)
-        _validate_production_secret("AUTH_TOKEN_SECRET", self.auth_token_secret)
-        if self.embed_enabled:
-            _validate_production_secret(
-                "EMBED_EXTERNAL_TOKEN_SECRET",
-                self.embed_external_token_secret,
-            )
+        self._validate_crm_push_config()
         return self
+
+    def _validate_crm_push_config(self) -> None:
+        """校验 CRM 地址与当前环境匹配，并保证启用时配置完整。
+
+        CRM 凭据只能从服务器环境变量读取。测试/本地环境禁止指向正式地址，
+        生产环境禁止指向测试地址，避免误把真实线索写入错误系统。
+        """
+        allowed_statuses = {item.value for item in LeadStatus}
+        configured_statuses = self.crm_allowed_lead_status_list
+        if not configured_statuses:
+            raise ValueError("CRM_ALLOWED_LEAD_STATUSES must not be empty")
+        invalid_statuses = sorted(set(configured_statuses) - allowed_statuses)
+        if invalid_statuses:
+            raise ValueError(
+                "CRM_ALLOWED_LEAD_STATUSES contains unsupported values: "
+                + ", ".join(invalid_statuses)
+            )
+
+        if not self.crm_base_url:
+            if self.crm_push_enabled:
+                raise ValueError("CRM_BASE_URL is required when CRM_PUSH_ENABLED is true")
+            return
+
+        # 领取后的最坏耗时包括：首次发起、401 后取新 Token、再次发起，共三次请求。
+        # 租约短于这个上限时，任务可能在原进程仍等待响应时被另一个进程判为不确定。
+        if self.crm_lease_seconds < self.crm_request_timeout_seconds * 3:
+            raise ValueError(
+                "CRM_LEASE_SECONDS must be at least three times "
+                "CRM_REQUEST_TIMEOUT_SECONDS"
+            )
+
+        base_url = self.crm_base_url.strip().rstrip("/")
+        is_production = self.environment.strip().lower() in PRODUCTION_ENVIRONMENTS
+        expected_base_url = (
+            CRM_PRODUCTION_BASE_URL if is_production else CRM_TEST_BASE_URL
+        )
+        if base_url != expected_base_url:
+            raise ValueError(
+                "CRM_BASE_URL does not match the current environment; "
+                f"expected {expected_base_url}"
+            )
+        self.crm_base_url = base_url
+
+        if self.crm_push_enabled:
+            client_secret = (
+                self.crm_client_secret.get_secret_value()
+                if self.crm_client_secret is not None
+                else None
+            )
+            required_fields = {
+                "CRM_CLIENT_ID": self.crm_client_id,
+                "CRM_CLIENT_SECRET": client_secret,
+                "CRM_USER_ID": self.crm_user_id,
+                "CRM_DEPARTMENT_ID": self.crm_department_id,
+            }
+            missing = [
+                name
+                for name, value in required_fields.items()
+                if not value or not value.strip()
+            ]
+            if missing:
+                raise ValueError(
+                    "CRM push is enabled but required settings are missing: "
+                    + ", ".join(missing)
+                )
 
 
 @lru_cache

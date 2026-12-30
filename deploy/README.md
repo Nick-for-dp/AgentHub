@@ -45,11 +45,14 @@
 deploy/
 ├── README.md                          ★ 本文件，部署主入口
 ├── public-embed.md                    公网嵌入上线 Runbook（agent.zjmi56.com，ADR-022）
+├── crm-push.md                        CRM 线索推送上线、手工补推与运维
 ├── hosts.example                      内网 hosts 别名配置样例
 ├── nginx/
 │   └── agenthub.conf                  Nginx 站点配置（三段式：80公网嵌入/80内网客户/81管理）
 ├── systemd/
-│   └── agenthub-backend.service       后端 systemd unit
+│   ├── agenthub-backend.service       后端 systemd unit
+│   ├── agenthub-crm-push.service      CRM 推送单次任务
+│   └── agenthub-crm-push.timer        每日 CRM 增量任务（安装后默认不启用）
 ├── logrotate/
 │   └── agenthub                       Nginx 日志轮转规则
 └── backup/

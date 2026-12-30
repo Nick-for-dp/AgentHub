@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from contextlib import contextmanager
 
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -25,6 +26,17 @@ def _lazy_init() -> tuple[Engine, sessionmaker]:
 
 
 def get_db() -> Generator[Session, None, None]:
+    _, session_factory = _lazy_init()
+    db: Session = session_factory()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def session_scope() -> Generator[Session, None, None]:
+    """供后台命令使用独立 Session；提交和回滚由调用方显式控制。"""
     _, session_factory = _lazy_init()
     db: Session = session_factory()
     try:

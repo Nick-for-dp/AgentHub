@@ -1,0 +1,36 @@
+# AgentHub CRM 线索推送单次任务
+#
+# 由 agenthub-crm-push.timer 触发，只执行每日增量；首次历史补推请手工运行
+# `... cli backfill`，不要用 systemctl start 本 unit（本 unit 固定执行 daily）。
+# daily 在 backfill 自动写入完成标记前会拒绝执行，不会自动推送历史线索。
+
+[Unit]
+Description=AgentHub CRM lead push (oneshot)
+Documentation=https://github.com/wukehan/AgentHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agenthub
+Group=agenthub
+WorkingDirectory=/opt/agenthub/backend
+EnvironmentFile=/opt/agenthub/backend/.env
+
+# 数据库行锁已经保证不重复发送；flock 只防止定时任务与另一次定时任务重叠。
+StateDirectory=agenthub-crm-push
+StateDirectoryMode=0750
+ExecStart=/usr/bin/flock -n /var/lib/agenthub-crm-push/run.lock /usr/local/bin/uv run python -m app.modules.crm_push.cli daily
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+TimeoutStartSec=1h
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agenthub-crm-push

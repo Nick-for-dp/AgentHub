@@ -137,6 +137,15 @@ class LeadCaptureEventStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class CrmPushStatus(StrEnum):
+    PENDING = "PENDING"
+    SENDING = "SENDING"
+    SUBMITTED = "SUBMITTED"
+    REJECTED = "REJECTED"
+    UNCERTAIN = "UNCERTAIN"
+    FAILED = "FAILED"
+
+
 class EvaluationCaseType(StrEnum):
     QA = "QA"
     REGRESSION = "REGRESSION"
