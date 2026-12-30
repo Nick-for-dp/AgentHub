@@ -23,7 +23,7 @@ sudo -u agenthub bash -lc "cd /opt/agenthub/backend && uv run python -m app.modu
 ```dotenv
 ENVIRONMENT=production
 CRM_PUSH_ENABLED=true
-CRM_BASE_URL=https://crm.zjmi56.com
+CRM_BASE_URL=http://10.128.140.201:8080
 CRM_CLIENT_ID=<CRM 客户端 ID>
 CRM_CLIENT_SECRET=<CRM 客户端密钥>
 CRM_USER_ID=<生产环境 userId>
@@ -33,6 +33,7 @@ CRM_DEPARTMENT_ID=<生产环境 departmentId>
 其他 `CRM_*` 参数有默认值，见 [backend/.env.example](../backend/.env.example)，通常不用改。租约必须至少是请求预算的 3 倍。
 
 - 测试地址、测试 userId/departmentId 不能用于生产；值见《CRM 线索库 OpenAPI 发起流程接口文档》。
+- 生产当前走 CRM 内网直连 `http://10.128.140.201:8080`；WAF 恢复后可将 `CRM_BASE_URL` 切回 `https://crm.zjmi56.com`。本地/测试环境只能使用 `https://crmtest.zjmi56.com`。
 - CLI 每次启动都会读取 `.env`；设为 `true` 或临时关闭不需要重启后端。
 - 秘密只写在 `.env` 中，不进仓库、命令参数或日志。
 

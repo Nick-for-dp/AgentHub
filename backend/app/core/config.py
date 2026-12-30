@@ -24,6 +24,7 @@ DEFAULT_AUTH_COOKIE_NAME = "agenthub_session"
 DEFAULT_EMBED_SESSION_COOKIE_NAME = "agenthub_embed_session"
 CRM_TEST_BASE_URL = "https://crmtest.zjmi56.com"
 CRM_PRODUCTION_BASE_URL = "https://crm.zjmi56.com"
+CRM_PRODUCTION_INTERNAL_BASE_URL = "http://10.128.140.201:8080"
 
 
 class Settings(BaseSettings):
@@ -198,13 +199,15 @@ class Settings(BaseSettings):
 
         base_url = self.crm_base_url.strip().rstrip("/")
         is_production = self.environment.strip().lower() in PRODUCTION_ENVIRONMENTS
-        expected_base_url = (
-            CRM_PRODUCTION_BASE_URL if is_production else CRM_TEST_BASE_URL
+        allowed_base_urls = (
+            {CRM_PRODUCTION_BASE_URL, CRM_PRODUCTION_INTERNAL_BASE_URL}
+            if is_production
+            else {CRM_TEST_BASE_URL}
         )
-        if base_url != expected_base_url:
+        if base_url not in allowed_base_urls:
             raise ValueError(
                 "CRM_BASE_URL does not match the current environment; "
-                f"expected {expected_base_url}"
+                f"expected one of: {', '.join(sorted(allowed_base_urls))}"
             )
         self.crm_base_url = base_url
 
